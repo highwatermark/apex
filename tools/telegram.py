@@ -33,7 +33,6 @@ def send_telegram(message: str) -> dict:
     payload = {
         "chat_id": chat_id,
         "text": message,
-        "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
 

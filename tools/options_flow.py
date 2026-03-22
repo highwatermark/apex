@@ -4,7 +4,7 @@ import os
 import math
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from collections import defaultdict
 
 import requests
@@ -16,6 +16,24 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 logger = logging.getLogger("apex")
 
 UW_BASE_URL = "https://api.unusualwhales.com/api"
+
+
+def _count_sweeps_in_window(sweeps: list, window_minutes: int = 90) -> int:
+    """Count sweeps within the time window. Uses timezone-aware UTC comparison."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=window_minutes)
+    count = 0
+    for sweep in sweeps:
+        ts_str = sweep.get("timestamp", "")
+        if not ts_str:
+            count += 1  # No timestamp = assume recent
+            continue
+        try:
+            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if ts >= cutoff:
+                count += 1
+        except (ValueError, TypeError):
+            count += 1  # Can't parse = assume recent
+    return count
 UW_FLOW_ENDPOINT = f"{UW_BASE_URL}/option-trades/flow-alerts"
 
 
@@ -159,7 +177,7 @@ def get_unusual_whales_flow(lookback_hours: int = 16) -> list:
     # Apply sweep concentration boost
     for item in filtered:
         ticker = item["ticker"]
-        count = len(ticker_sweeps.get(ticker, []))
+        count = _count_sweeps_in_window(ticker_sweeps.get(ticker, []))
         item["sweep_count_90min"] = count
 
         if count >= 4:

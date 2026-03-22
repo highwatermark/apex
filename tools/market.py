@@ -4,6 +4,7 @@ import logging
 from datetime import datetime, timedelta
 
 import numpy as np
+import pytz
 import yfinance as yf
 
 logger = logging.getLogger("apex")
@@ -49,6 +50,12 @@ def get_regime() -> dict:
         else:
             regime = "RISK_ON"
 
+        et = pytz.timezone("America/New_York")
+        now_et = datetime.now(et)
+        market_open = now_et.hour >= 9 and now_et.minute >= 30
+        market_close = now_et.hour >= 16
+        is_market_hours = market_open and not market_close and now_et.weekday() < 5
+
         return {
             "regime": regime,
             "vix": round(vix, 2),
@@ -57,6 +64,8 @@ def get_regime() -> dict:
             "sma_50": round(sma_50, 2),
             "spy_vs_sma20_pct": spy_vs_sma20_pct,
             "spy_vs_sma50_pct": spy_vs_sma50_pct,
+            "data_source": "live" if is_market_hours else "previous_close",
+            "note": "" if is_market_hours else "Data from previous close. Verify against premarket activity.",
         }
     except Exception as e:
         logger.error(f"get_regime error: {e}")

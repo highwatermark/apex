@@ -7,6 +7,7 @@ import logging
 import sys
 from pathlib import Path
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 
 import pytz
 from dotenv import load_dotenv
@@ -23,7 +24,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     handlers=[
-        logging.FileHandler(LOG_DIR / "apex.log"),
+        RotatingFileHandler(LOG_DIR / "apex.log", maxBytes=10*1024*1024, backupCount=5),
         logging.StreamHandler(sys.stdout),
     ],
 )
@@ -104,6 +105,11 @@ def run_agent_session(
             )
         except Exception as e:
             logger.error(f"API call failed on turn {turn + 1}: {e}")
+            try:
+                from tools.telegram import send_telegram
+                send_telegram(f"APEX-1 API ERROR in {session_type} (turn {turn+1}): {str(e)[:200]}")
+            except Exception:
+                pass
             break
 
         # Log Claude's reasoning text

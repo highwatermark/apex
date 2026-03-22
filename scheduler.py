@@ -4,11 +4,36 @@ import os
 import sys
 import logging
 from pathlib import Path
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 import pytz
 from dotenv import load_dotenv
+
+US_MARKET_HOLIDAYS_2026 = {
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03",
+    "2026-05-25", "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+}
+
+
+def _is_trading_day() -> bool:
+    """Check if today is a trading day. Uses static holiday list + weekday check."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    if today in US_MARKET_HOLIDAYS_2026:
+        return False
+    day_of_week = datetime.now().weekday()
+    if day_of_week >= 5:
+        return False
+    # Try Alpaca calendar as additional check
+    try:
+        from tools.alpaca import _get_client
+        client = _get_client(is_paper=True)
+        calendar = client.get_calendar(start=today, end=today)
+        return len(calendar) > 0
+    except Exception:
+        return True  # Static check already passed; weekday + not a known holiday
 
 load_dotenv(Path(__file__).parent / ".env")
 
@@ -22,7 +47,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     handlers=[
-        logging.FileHandler(LOG_DIR / "apex.log"),
+        RotatingFileHandler(LOG_DIR / "apex.log", maxBytes=10*1024*1024, backupCount=5),
         logging.StreamHandler(sys.stdout),
     ],
 )
@@ -34,6 +59,9 @@ scheduler = BlockingScheduler(timezone=ET)
 
 def job(session_type):
     """Run a trading session. Catches all exceptions to prevent scheduler crash."""
+    if not _is_trading_day():
+        logger.info(f"Not a trading day — skipping {session_type}")
+        return
     try:
         logger.info(f"Scheduler firing: {session_type}")
         run_agent_session(session_type, get_context(session_type))
