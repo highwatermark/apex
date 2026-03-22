@@ -1,0 +1,7 @@
+{
+  "unusual_whales": {"trades": 0, "wins": 0, "win_rate": null, "avg_return_pct": null, "false_positive_rate": null},
+  "ml_signal": {"trades": 0, "wins": 0, "win_rate": null, "avg_return_pct": null, "out_of_sample_last_20": null},
+  "price_momentum": {"trades": 0, "wins": 0, "win_rate": null, "avg_return_pct": null},
+  "dual_source_uw_ml": {"trades": 0, "wins": 0, "win_rate": null, "avg_return_pct": null},
+  "triple_source_all": {"trades": 0, "wins": 0, "win_rate": null, "avg_return_pct": null}
+}

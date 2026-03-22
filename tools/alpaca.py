@@ -1,0 +1,548 @@
+"""APEX-1 Alpaca Execution Layer — order placement, position management, safety limits."""
+
+import os
+import json
+import sqlite3
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from alpaca.trading.client import TradingClient
+from alpaca.trading.requests import (
+    MarketOrderRequest,
+    LimitOrderRequest,
+)
+from alpaca.trading.enums import OrderSide, TimeInForce, OrderType, AssetClass
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent.parent / ".env")
+
+logger = logging.getLogger("apex")
+
+# Safety limits — hardcoded, never overridden by Claude's reasoning
+MAX_LIVE_POSITION_USD = 40.00   # max premium per trade in live mode
+MAX_PAPER_POSITION_USD = 160.00
+MIN_DTE = 3                     # never buy options expiring in < 3 days
+ALLOWED_DIRECTIONS = ["call"]   # calls only in v1
+
+DB_PATH = Path(__file__).parent.parent / "db" / "trades.db"
+
+
+def _get_client(is_paper: bool = True) -> TradingClient:
+    """Get Alpaca trading client. Forces paper if LIVE_TRADING_ENABLED != true."""
+    if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+        is_paper = True
+    return TradingClient(
+        api_key=os.getenv("ALPACA_API_KEY"),
+        secret_key=os.getenv("ALPACA_SECRET_KEY"),
+        paper=is_paper,
+    )
+
+
+def _log_trade_entry(trade_data: dict):
+    """Log trade entry to SQLite."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO trades (
+                date, ticker, contract_symbol, direction, entry_price,
+                quantity, premium_paid, signal_sources, conviction_score,
+                uw_score, uw_sweep_concentration, ml_confidence, ml_decay_flag,
+                momentum_aligned, is_paper, entry_time, regime_at_entry
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            trade_data.get("date", datetime.now().strftime("%Y-%m-%d")),
+            trade_data.get("ticker", ""),
+            trade_data.get("contract_symbol", ""),
+            trade_data.get("direction", "call"),
+            trade_data.get("entry_price", 0),
+            trade_data.get("quantity", 0),
+            trade_data.get("premium_paid", 0),
+            trade_data.get("signal_sources", ""),
+            trade_data.get("conviction_score"),
+            trade_data.get("uw_score"),
+            trade_data.get("uw_sweep_concentration"),
+            trade_data.get("ml_confidence"),
+            trade_data.get("ml_decay_flag", 0),
+            trade_data.get("momentum_aligned"),
+            1 if trade_data.get("is_paper", True) else 0,
+            datetime.now().isoformat(),
+            trade_data.get("regime_at_entry", ""),
+        ))
+        trade_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return trade_id
+    except Exception as e:
+        logger.error(f"DB trade entry error: {e}")
+        return None
+
+
+def _log_trade_exit(contract_symbol: str, exit_price: float, pnl_dollar: float,
+                    pnl_pct: float, exit_reason: str):
+    """Update trade record with exit data."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE trades SET
+                exit_price = ?,
+                premium_received = ?,
+                pnl_dollar = ?,
+                pnl_pct = ?,
+                exit_reason = ?,
+                exit_time = ?
+            WHERE contract_symbol = ? AND exit_price IS NULL
+            ORDER BY id DESC LIMIT 1
+        """, (
+            exit_price,
+            exit_price,
+            pnl_dollar,
+            pnl_pct,
+            exit_reason,
+            datetime.now().isoformat(),
+            contract_symbol,
+        ))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"DB trade exit error: {e}")
+
+
+def _send_audit(message: str):
+    """Send Telegram audit message for trade actions."""
+    try:
+        from tools.telegram import send_telegram
+        send_telegram(message)
+    except Exception as e:
+        logger.error(f"Telegram audit failed: {e}")
+
+
+def get_account(is_paper: bool = True) -> dict:
+    """
+    Return current account state: equity, buying_power, cash,
+    portfolio_value, is_paper. Claude calls this at the start of
+    every trading session to know exactly what it has to work with.
+    """
+    try:
+        client = _get_client(is_paper)
+        account = client.get_account()
+        return {
+            "equity": float(account.equity),
+            "buying_power": float(account.buying_power),
+            "cash": float(account.cash),
+            "portfolio_value": float(account.portfolio_value),
+            "is_paper": is_paper or not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true",
+            "status": account.status,
+            "currency": account.currency,
+        }
+    except Exception as e:
+        logger.error(f"get_account error: {e}")
+        return {"error": str(e), "is_paper": is_paper}
+
+
+def get_positions(is_paper: bool = True) -> list:
+    """
+    Return all open positions: symbol, qty, market_value,
+    unrealized_pl, unrealized_plpc, avg_entry_price.
+    Claude calls this in every monitor session to check P&L
+    against stop (-40%) and target (+80%) thresholds.
+    """
+    try:
+        client = _get_client(is_paper)
+        positions = client.get_all_positions()
+        result = []
+        for pos in positions:
+            result.append({
+                "symbol": pos.symbol,
+                "qty": int(pos.qty),
+                "market_value": float(pos.market_value) if pos.market_value else 0,
+                "unrealized_pl": float(pos.unrealized_pl) if pos.unrealized_pl else 0,
+                "unrealized_plpc": float(pos.unrealized_plpc) if pos.unrealized_plpc else 0,
+                "avg_entry_price": float(pos.avg_entry_price) if pos.avg_entry_price else 0,
+                "current_price": float(pos.current_price) if pos.current_price else 0,
+                "asset_class": str(pos.asset_class) if pos.asset_class else "unknown",
+            })
+        return result
+    except Exception as e:
+        logger.error(f"get_positions error: {e}")
+        return [{"error": str(e)}]
+
+
+def get_option_chain(ticker: str, expiry_date: str) -> list:
+    """
+    Return available options contracts for a ticker and expiry.
+    Includes: contract_symbol, strike, bid, ask, mid, delta,
+              iv, open_interest, volume.
+    Claude uses this to select the specific contract before placing an order.
+    Target delta 0.30-0.55, slightly OTM.
+    """
+    try:
+        import yfinance as yf
+
+        tk = yf.Ticker(ticker)
+        expirations = tk.options
+
+        if not expirations:
+            return [{"error": f"No options available for {ticker}"}]
+
+        # Find the matching or closest expiry
+        target = expiry_date
+        closest = min(expirations, key=lambda x: abs(
+            datetime.strptime(x, "%Y-%m-%d").date() -
+            datetime.strptime(target, "%Y-%m-%d").date()
+        ))
+
+        chain = tk.option_chain(closest)
+        calls = chain.calls
+
+        if calls.empty:
+            return [{"error": f"No call options for {ticker} expiring {closest}"}]
+
+        # Get current price for OTM filtering
+        hist = tk.history(period="1d")
+        current_price = float(hist["Close"].iloc[-1]) if not hist.empty else 0
+
+        results = []
+        for _, row in calls.iterrows():
+            strike = float(row.get("strike", 0))
+            bid = float(row.get("bid", 0))
+            ask = float(row.get("ask", 0))
+            mid = round((bid + ask) / 2, 2)
+            iv = float(row.get("impliedVolatility", 0))
+            oi = int(row.get("openInterest", 0) or 0)
+            vol = int(row.get("volume", 0) or 0)
+
+            # Estimate delta from moneyness and IV (rough approximation)
+            # In practice, slightly OTM calls have delta 0.30-0.45
+            moneyness = current_price / strike if strike > 0 else 0
+            estimated_delta = _estimate_delta(moneyness, iv)
+
+            results.append({
+                "contract_symbol": row.get("contractSymbol", ""),
+                "strike": strike,
+                "bid": bid,
+                "ask": ask,
+                "mid": mid,
+                "spread": round(ask - bid, 2),
+                "estimated_delta": estimated_delta,
+                "iv": round(iv, 4),
+                "open_interest": oi,
+                "volume": vol,
+                "expiry": closest,
+                "in_the_money": row.get("inTheMoney", False),
+            })
+
+        # Sort by proximity to target delta range (0.30-0.55)
+        results.sort(key=lambda x: abs(x["estimated_delta"] - 0.42))
+        return results
+
+    except Exception as e:
+        logger.error(f"get_option_chain error for {ticker}: {e}")
+        return [{"error": str(e), "ticker": ticker}]
+
+
+def _estimate_delta(moneyness: float, iv: float) -> float:
+    """Rough delta estimate from moneyness. For proper delta, use a pricing model."""
+    if moneyness <= 0:
+        return 0.0
+    # Simple approximation: ATM ~0.50, OTM decreases
+    if moneyness >= 1.0:
+        # ITM
+        delta = min(0.95, 0.50 + (moneyness - 1.0) * 2.0)
+    else:
+        # OTM
+        delta = max(0.05, 0.50 - (1.0 - moneyness) * 2.5)
+    return round(delta, 2)
+
+
+def place_option_order(
+    contract_symbol: str,
+    quantity: int,
+    limit_price: float,
+    is_paper: bool = True,
+    signal_sources: str = "",
+    conviction_score: float = 0.0,
+    uw_score: float = None,
+    uw_sweep_concentration: int = None,
+    ml_confidence: float = None,
+    ml_decay_flag: bool = False,
+    momentum_aligned: bool = None,
+    regime_at_entry: str = "",
+) -> dict:
+    """
+    Place an ASK-side limit order for an options contract.
+
+    Safety checks before placing:
+      - Extract DTE from contract_symbol. Reject if DTE < MIN_DTE.
+      - Extract direction from contract_symbol. Reject if not in ALLOWED_DIRECTIONS.
+      - Compute total premium = limit_price * quantity * 100.
+        If is_paper=False AND total_premium > MAX_LIVE_POSITION_USD -> reject with error.
+    """
+    try:
+        # Safety: force paper if not live enabled
+        if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+            is_paper = True
+
+        # Extract DTE from contract symbol (format: TICKER YYMMDD C/P STRIKE)
+        dte = _extract_dte(contract_symbol)
+        if dte is not None and dte < MIN_DTE:
+            return {
+                "error": f"DTE {dte} below minimum {MIN_DTE}. Order rejected.",
+                "order_placed": False,
+            }
+
+        # Extract direction
+        direction = _extract_direction(contract_symbol)
+        if direction not in ALLOWED_DIRECTIONS:
+            return {
+                "error": f"Direction '{direction}' not allowed. Only {ALLOWED_DIRECTIONS} permitted.",
+                "order_placed": False,
+            }
+
+        # Total premium check
+        total_premium = limit_price * quantity * 100
+        max_allowed = MAX_PAPER_POSITION_USD if is_paper else MAX_LIVE_POSITION_USD
+        if total_premium > max_allowed:
+            return {
+                "error": f"Total premium ${total_premium:.2f} exceeds max ${max_allowed:.2f}. Order rejected.",
+                "order_placed": False,
+            }
+
+        # Place the order
+        client = _get_client(is_paper)
+
+        # For options on Alpaca, we submit a limit order on the option symbol
+        order_data = LimitOrderRequest(
+            symbol=contract_symbol,
+            qty=quantity,
+            side=OrderSide.BUY,
+            type=OrderType.LIMIT,
+            time_in_force=TimeInForce.DAY,
+            limit_price=limit_price,
+        )
+
+        order = client.submit_order(order_data)
+
+        # Extract ticker from contract symbol
+        ticker = _extract_ticker(contract_symbol)
+
+        # Log to database
+        trade_id = _log_trade_entry({
+            "ticker": ticker,
+            "contract_symbol": contract_symbol,
+            "direction": direction,
+            "entry_price": limit_price,
+            "quantity": quantity,
+            "premium_paid": total_premium,
+            "signal_sources": signal_sources,
+            "conviction_score": conviction_score,
+            "uw_score": uw_score,
+            "uw_sweep_concentration": uw_sweep_concentration,
+            "ml_confidence": ml_confidence,
+            "ml_decay_flag": 1 if ml_decay_flag else 0,
+            "momentum_aligned": 1 if momentum_aligned else 0 if momentum_aligned is not None else None,
+            "is_paper": is_paper,
+            "regime_at_entry": regime_at_entry,
+        })
+
+        # Telegram audit
+        mode = "PAPER" if is_paper else "LIVE"
+        _send_audit(
+            f"[APEX-1 ORDER] {mode}\n"
+            f"{contract_symbol} x{quantity}\n"
+            f"Limit: ${limit_price:.2f} | Total: ${total_premium:.2f}\n"
+            f"Signals: {signal_sources}\n"
+            f"Status: {order.status}"
+        )
+
+        return {
+            "order_id": str(order.id),
+            "status": str(order.status),
+            "contract_symbol": contract_symbol,
+            "quantity": quantity,
+            "limit_price": limit_price,
+            "total_premium": total_premium,
+            "is_paper": is_paper,
+            "order_placed": True,
+            "trade_db_id": trade_id,
+        }
+
+    except Exception as e:
+        logger.error(f"place_option_order error: {e}")
+        _send_audit(f"[APEX-1 ORDER FAILED] {contract_symbol}: {e}")
+        return {"error": str(e), "order_placed": False}
+
+
+def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str = "") -> dict:
+    """
+    Close a specific position at market price.
+    Log exit to trades.db: exit_price, pnl_dollar, pnl_pct, exit_reason.
+    Send Telegram audit message with P&L.
+    Return final P&L.
+    """
+    try:
+        if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+            is_paper = True
+
+        client = _get_client(is_paper)
+
+        # Get current position data before closing
+        positions = client.get_all_positions()
+        pos_data = None
+        for pos in positions:
+            if pos.symbol == contract_symbol:
+                pos_data = pos
+                break
+
+        if pos_data is None:
+            return {"error": f"No open position found for {contract_symbol}", "closed": False}
+
+        entry_price = float(pos_data.avg_entry_price)
+        current_price = float(pos_data.current_price) if pos_data.current_price else 0
+        unrealized_pl = float(pos_data.unrealized_pl) if pos_data.unrealized_pl else 0
+        unrealized_plpc = float(pos_data.unrealized_plpc) if pos_data.unrealized_plpc else 0
+        qty = int(pos_data.qty)
+
+        # Close the position
+        client.close_position(contract_symbol)
+
+        # Log to database
+        _log_trade_exit(
+            contract_symbol=contract_symbol,
+            exit_price=current_price,
+            pnl_dollar=unrealized_pl,
+            pnl_pct=unrealized_plpc,
+            exit_reason=exit_reason,
+        )
+
+        # Telegram audit
+        mode = "PAPER" if is_paper else "LIVE"
+        pnl_emoji = "+" if unrealized_pl >= 0 else ""
+        _send_audit(
+            f"[APEX-1 CLOSE] {mode}\n"
+            f"{contract_symbol} x{qty}\n"
+            f"Entry: ${entry_price:.2f} -> Exit: ${current_price:.2f}\n"
+            f"P&L: {pnl_emoji}${unrealized_pl:.2f} ({pnl_emoji}{unrealized_plpc:.1%})\n"
+            f"Reason: {exit_reason}"
+        )
+
+        return {
+            "contract_symbol": contract_symbol,
+            "exit_price": current_price,
+            "pnl_dollar": unrealized_pl,
+            "pnl_pct": unrealized_plpc,
+            "exit_reason": exit_reason,
+            "closed": True,
+            "is_paper": is_paper,
+        }
+
+    except Exception as e:
+        logger.error(f"close_position error for {contract_symbol}: {e}")
+        return {"error": str(e), "closed": False}
+
+
+def close_all_positions(is_paper: bool = True) -> dict:
+    """
+    Close all open positions. Used for force-close at 3:45pm ET.
+    Calls close_position for each open position.
+    Returns summary: positions_closed, total_pnl.
+    """
+    try:
+        if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+            is_paper = True
+
+        client = _get_client(is_paper)
+        positions = client.get_all_positions()
+
+        if not positions:
+            return {"positions_closed": 0, "total_pnl": 0.0, "message": "No positions to close"}
+
+        total_pnl = 0.0
+        closed = 0
+        errors = []
+
+        for pos in positions:
+            result = close_position(pos.symbol, is_paper=is_paper, exit_reason="force_close_3:45pm")
+            if result.get("closed"):
+                total_pnl += result.get("pnl_dollar", 0)
+                closed += 1
+            else:
+                errors.append({"symbol": pos.symbol, "error": result.get("error")})
+
+        return {
+            "positions_closed": closed,
+            "total_pnl": round(total_pnl, 2),
+            "errors": errors if errors else None,
+        }
+
+    except Exception as e:
+        logger.error(f"close_all_positions error: {e}")
+        return {"error": str(e), "positions_closed": 0}
+
+
+def get_order_status(order_id: str, is_paper: bool = True) -> dict:
+    """Check order status: filled, pending, cancelled, rejected."""
+    try:
+        client = _get_client(is_paper)
+        order = client.get_order_by_id(order_id)
+        return {
+            "order_id": str(order.id),
+            "status": str(order.status),
+            "symbol": order.symbol,
+            "qty": str(order.qty),
+            "filled_qty": str(order.filled_qty) if order.filled_qty else "0",
+            "limit_price": str(order.limit_price) if order.limit_price else None,
+            "filled_avg_price": str(order.filled_avg_price) if order.filled_avg_price else None,
+            "created_at": str(order.created_at),
+        }
+    except Exception as e:
+        logger.error(f"get_order_status error: {e}")
+        return {"error": str(e), "order_id": order_id}
+
+
+def cancel_order(order_id: str, is_paper: bool = True) -> dict:
+    """Cancel a pending order. Use when an entry hasn't filled within 5 minutes."""
+    try:
+        client = _get_client(is_paper)
+        client.cancel_order_by_id(order_id)
+
+        _send_audit(f"[APEX-1 CANCEL] Order {order_id} cancelled")
+
+        return {"status": "cancelled", "order_id": order_id}
+    except Exception as e:
+        logger.error(f"cancel_order error: {e}")
+        return {"error": str(e), "order_id": order_id}
+
+
+def _extract_dte(contract_symbol: str) -> int:
+    """Extract DTE from OCC option symbol format (e.g., NVDA260328C00145000)."""
+    try:
+        # OCC format: SYMBOL + YYMMDD + C/P + STRIKE(8 digits)
+        # Find the date portion — it's 6 digits before C or P
+        import re
+        match = re.search(r'(\d{6})[CP]', contract_symbol)
+        if match:
+            date_str = match.group(1)
+            expiry = datetime.strptime(date_str, "%y%m%d").date()
+            return (expiry - datetime.now().date()).days
+        return None
+    except Exception:
+        return None
+
+
+def _extract_direction(contract_symbol: str) -> str:
+    """Extract direction (call/put) from OCC option symbol."""
+    import re
+    match = re.search(r'\d{6}([CP])', contract_symbol)
+    if match:
+        return "call" if match.group(1) == "C" else "put"
+    return "unknown"
+
+
+def _extract_ticker(contract_symbol: str) -> str:
+    """Extract ticker from OCC option symbol."""
+    import re
+    match = re.match(r'^([A-Z]+)\d', contract_symbol)
+    return match.group(1) if match else contract_symbol

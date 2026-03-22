@@ -1,0 +1,22 @@
+{
+  "day_number": 0,
+  "live_capital_start_usd": 200.0,
+  "live_capital_current_usd": 200.0,
+  "paper_capital_start_usd": 800.0,
+  "paper_capital_current_usd": 800.0,
+  "signal_weights": {
+    "unusual_whales": 0.4,
+    "ml_signal": 0.4,
+    "price_momentum": 0.2
+  },
+  "open_positions": [],
+  "last_regime": "NEUTRAL",
+  "trading_days_since_evolution": 0,
+  "evolution_cycle_count": 0,
+  "last_hypothesis": "",
+  "daily_pnl_history": [],
+  "total_trades": 0,
+  "total_wins": 0,
+  "agent_notes": "Day 0 Pre-Market Analysis:\n- Regime: NEUTRAL (VIX 26.78, SPY -3.76% below SMA20) - reduce position sizes by 50%\n- UW Flow: Strong activity - SPY showing massive repeated hits with 11 sweeps/90min, PLTR $721K sweep at $150 strike, MU clustered activity\n- ML: No signals available yet (file not found) - relying on UW flow only today\n- Pattern Library: Empty - building from scratch\n- Earnings: No blackouts on top candidates\n- Stance: CAUTIOUS - NEUTRAL regime + no ML confirmation = size down, focus on highest conviction UW plays only\n- Top Watchlist: SPY calls (653-655 strikes, 3/26-3/27 expiry), PLTR 150C 3/27, MU 420-430C 3/27\n- Plan: Wait for 9:45am open, check momentum alignment, enter only if 2+ signals align with reduced sizing",
+  "last_updated": "2026-03-22T07:14:50.003706"
+}

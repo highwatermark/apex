@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+db/trades.db
+logs/*.log
+.venv/
+venv/
