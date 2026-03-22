@@ -113,8 +113,8 @@ def get_price_data(ticker: str) -> dict:
             orb_high = float(intraday["High"].iloc[:3].max())  # First 15 mins (3x 5m bars)
             orb = current_price > orb_high and volume_ratio > 1.5
 
-        # IV rank estimate from option chain
-        iv_rank = _estimate_iv_rank(tk)
+        # IV chain percentile estimate from option chain (NOT historical IV rank)
+        iv_chain_percentile = _estimate_iv_rank(tk)
 
         return {
             "ticker": ticker,
@@ -124,7 +124,7 @@ def get_price_data(ticker: str) -> dict:
             "volume_ratio": volume_ratio,
             "momentum_5m": momentum_5m,
             "momentum_1h": momentum_1h,
-            "iv_rank": iv_rank,
+            "iv_chain_percentile": iv_chain_percentile,
             "opening_range_breakout": orb,
             "above_sma20": current_price > sma_20,
             "above_sma50": current_price > sma_50,
@@ -135,7 +135,14 @@ def get_price_data(ticker: str) -> dict:
 
 
 def _estimate_iv_rank(tk) -> int:
-    """Estimate IV rank from option chain implied volatilities."""
+    """Estimate IV chain percentile from option chain implied volatilities.
+
+    NOTE: This is NOT a historical IV rank. It measures where the median IV
+    sits within the cross-strike IV range of the nearest expiry chain.
+    A true historical IV rank would require 52-week IV history, which is not
+    available here. This metric is exposed as 'iv_chain_percentile' to avoid
+    confusion with the standard definition of IV rank.
+    """
     try:
         expirations = tk.options
         if not expirations:
@@ -152,7 +159,7 @@ def _estimate_iv_rank(tk) -> int:
             return -1
 
         current_iv = float(ivs.median())
-        # Rough IV rank: where current IV sits in recent range
+        # Where current (median) IV sits within the cross-strike IV range of this chain
         iv_min = float(ivs.min())
         iv_max = float(ivs.max())
         if iv_max == iv_min:

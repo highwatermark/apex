@@ -371,7 +371,11 @@ def _get_chain_from_yfinance(ticker: str, expiry_date: str) -> list:
             vol = int(float(vol_raw)) if vol_raw is not None and vol_raw == vol_raw else 0
 
             moneyness = current_price / strike if strike > 0 else 0
-            estimated_delta = _estimate_delta(moneyness, iv)
+            try:
+                chain_dte = (datetime.strptime(closest, "%Y-%m-%d").date() - datetime.now().date()).days
+            except Exception:
+                chain_dte = 7
+            estimated_delta = _estimate_delta(moneyness, iv, chain_dte)
 
             results.append({
                 "contract_symbol": symbol,
@@ -424,7 +428,11 @@ def get_option_chain(ticker: str, expiry_date: str) -> list:
                 for contract in alpaca_results:
                     strike = contract["strike"]
                     moneyness = current_price / strike if strike > 0 else 0
-                    contract["estimated_delta"] = _estimate_delta(moneyness, contract["iv"])
+                    try:
+                        contract_dte = (datetime.strptime(contract["expiry"], "%Y-%m-%d").date() - datetime.now().date()).days
+                    except Exception:
+                        contract_dte = 7
+                    contract["estimated_delta"] = _estimate_delta(moneyness, contract["iv"], contract_dte)
         except Exception:
             pass  # delta estimates remain 0.0; non-critical
 
@@ -436,18 +444,31 @@ def get_option_chain(ticker: str, expiry_date: str) -> list:
     return _get_chain_from_yfinance(ticker, expiry_date)
 
 
-def _estimate_delta(moneyness: float, iv: float) -> float:
-    """Rough delta estimate from moneyness. For proper delta, use a pricing model."""
-    if moneyness <= 0:
-        return 0.0
-    # Simple approximation: ATM ~0.50, OTM decreases
-    if moneyness >= 1.0:
-        # ITM
-        delta = min(0.95, 0.50 + (moneyness - 1.0) * 2.0)
-    else:
-        # OTM
-        delta = max(0.05, 0.50 - (1.0 - moneyness) * 2.5)
-    return round(delta, 2)
+def _estimate_delta(moneyness: float, iv: float, dte: int = 7) -> float:
+    """Black-Scholes delta for a call option.
+
+    Args:
+        moneyness: S/K ratio (1.0 = ATM, >1.0 = ITM, <1.0 = OTM)
+        iv: Implied volatility (e.g., 0.30 for 30%)
+        dte: Days to expiration
+    """
+    if moneyness <= 0 or dte <= 0 or iv <= 0:
+        return 0.5 if moneyness > 0 else 0.0  # Fallback
+
+    from scipy.stats import norm
+    import math
+
+    S = moneyness  # Normalized: S/K
+    K = 1.0
+    T = dte / 365.0
+    r = 0.05  # Risk-free rate approximation
+    sigma = iv
+
+    try:
+        d1 = (math.log(S / K) + (r + sigma**2 / 2) * T) / (sigma * math.sqrt(T))
+        return round(float(norm.cdf(d1)), 3)
+    except (ValueError, ZeroDivisionError):
+        return 0.5
 
 
 def place_option_order(
