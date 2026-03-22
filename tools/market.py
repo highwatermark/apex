@@ -211,15 +211,17 @@ def get_earnings_blackout(tickers: list) -> dict:
             results[ticker] = {
                 "next_earnings": "unknown",
                 "days_until": None,
-                "blackout": False,
+                "blackout": True,  # FAIL-CLOSED
+                "note": "Cannot determine earnings date — treating as blackout for safety",
             }
         except Exception as e:
             logger.error(f"Earnings check error for {ticker}: {e}")
             results[ticker] = {
                 "next_earnings": "error",
                 "days_until": None,
-                "blackout": False,
+                "blackout": True,  # FAIL-CLOSED
                 "error": str(e),
+                "note": "Earnings data unavailable — treating as blackout for safety",
             }
 
     return results

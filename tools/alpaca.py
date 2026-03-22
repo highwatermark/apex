@@ -88,10 +88,19 @@ def _log_trade_entry(trade_data: dict):
 
 def _log_trade_exit(contract_symbol: str, exit_price: float, pnl_dollar: float,
                     pnl_pct: float, exit_reason: str):
-    """Update trade record with exit data."""
+    """Update trade record with exit data. Uses subquery for SQLite compatibility."""
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
+        # Get quantity from entry record for premium_received calculation
+        cursor.execute(
+            "SELECT quantity FROM trades WHERE contract_symbol = ? AND exit_price IS NULL ORDER BY id DESC LIMIT 1",
+            (contract_symbol,)
+        )
+        row = cursor.fetchone()
+        qty = row[0] if row else 1
+        premium_received = exit_price * qty * 100
+
         cursor.execute("""
             UPDATE trades SET
                 exit_price = ?,
@@ -100,16 +109,14 @@ def _log_trade_exit(contract_symbol: str, exit_price: float, pnl_dollar: float,
                 pnl_pct = ?,
                 exit_reason = ?,
                 exit_time = ?
-            WHERE contract_symbol = ? AND exit_price IS NULL
-            ORDER BY id DESC LIMIT 1
+            WHERE id = (
+                SELECT id FROM trades
+                WHERE contract_symbol = ? AND exit_price IS NULL
+                ORDER BY id DESC LIMIT 1
+            )
         """, (
-            exit_price,
-            exit_price,
-            pnl_dollar,
-            pnl_pct,
-            exit_reason,
-            datetime.now().isoformat(),
-            contract_symbol,
+            exit_price, premium_received, pnl_dollar, pnl_pct,
+            exit_reason, datetime.now().isoformat(), contract_symbol,
         ))
         conn.commit()
         conn.close()

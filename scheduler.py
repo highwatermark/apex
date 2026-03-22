@@ -67,7 +67,7 @@ scheduler.add_job(
     lambda: job("monitor"),
     CronTrigger(
         minute="*/5",
-        hour="10,11,14,15",
+        hour="10,11,12,13,14,15",
         day_of_week="mon-fri",
         timezone=ET,
     ),

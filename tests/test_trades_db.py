@@ -63,3 +63,35 @@ def test_query_trades_empty_date(tmp_path):
     result = tdb.query_trades(date="2020-01-01")  # No trades on this date
     tdb.DB_PATH = original_path
     assert result == []
+
+
+def test_log_trade_exit_updates_correct_row(tmp_path):
+    """Trade exit should update the most recent open trade for that symbol."""
+    import sqlite3
+    db_path = tmp_path / "trades.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("""CREATE TABLE trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, contract_symbol TEXT,
+        exit_price REAL, premium_received REAL, pnl_dollar REAL,
+        pnl_pct REAL, exit_reason TEXT, exit_time TEXT, quantity INTEGER DEFAULT 1
+    )""")
+    conn.execute("INSERT INTO trades (contract_symbol, quantity) VALUES ('SPY260327C00655000', 2)")
+    conn.execute("INSERT INTO trades (contract_symbol, quantity) VALUES ('SPY260327C00655000', 1)")
+    conn.commit()
+    conn.close()
+
+    import tools.alpaca as alp
+    original_path = alp.DB_PATH
+    alp.DB_PATH = db_path
+
+    alp._log_trade_exit("SPY260327C00655000", 0.63, 28.0, 0.80, "target_hit")
+    alp.DB_PATH = original_path
+
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute("SELECT id, exit_price, exit_reason, premium_received FROM trades ORDER BY id").fetchall()
+    conn.close()
+
+    assert rows[0][1] is None, "Row 1 should NOT be updated"
+    assert rows[1][1] == 0.63, "Row 2 (most recent) should be updated"
+    assert rows[1][2] == "target_hit"
+    assert rows[1][3] == 63.0, "premium_received should be exit_price * qty * 100 = 0.63 * 1 * 100"
