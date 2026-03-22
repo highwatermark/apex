@@ -26,6 +26,7 @@ from tools.alpaca import (
 )
 from tools.ml_signal import get_ml_signals
 from tools.telegram import send_telegram
+from tools.trades_db import query_trades, query_trades_range
 from council.tools import (
     council_pre_trade_review,
     council_post_trade_review,
@@ -59,6 +60,8 @@ TOOL_REGISTRY = {
     "council_post_trade_review": council_post_trade_review,
     "council_daily_review": council_daily_review,
     "council_evolution_review": council_evolution_review,
+    "query_trades": query_trades,
+    "query_trades_range": query_trades_range,
 }
 
 # Anthropic tool definitions — Claude reads these descriptions to decide which tool to use
@@ -495,6 +498,33 @@ ALL_TOOLS = [
                 "total_trades_all_time": {"type": "integer", "description": "Total trade count across all time"},
             },
             "required": ["cycle_number", "current_weights", "proposed_weights", "weight_change_reasoning"],
+        },
+    },
+
+    # === EPISODIC MEMORY — TRADE HISTORY ===
+    {
+        "name": "query_trades",
+        "description": "Query your trade history from the episodic memory database. Returns today's trades by default, or trades for a specific date. Use this in postmarket to review what happened, compute win rates, and attribute signals. Each trade includes entry/exit prices, P&L, signal sources, and regime at entry.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "Date in YYYY-MM-DD format. Default: today."},
+                "limit": {"type": "integer", "description": "Max trades to return. Default: 50."},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "query_trades_range",
+        "description": "Query trades over a date range. Used in evolution cycles to analyze 5-day performance, compute signal attribution, and discover patterns. Returns all trades between start and end dates.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "start_date": {"type": "string", "description": "Start date YYYY-MM-DD"},
+                "end_date": {"type": "string", "description": "End date YYYY-MM-DD"},
+                "limit": {"type": "integer", "description": "Max trades. Default: 200."},
+            },
+            "required": ["start_date", "end_date"],
         },
     },
 ]
