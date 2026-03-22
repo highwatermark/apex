@@ -116,3 +116,32 @@ def test_premium_exceeds_live_max_rejected():
 
     assert result["order_placed"] is False
     assert "premium" in result["error"].lower() or "exceeds" in result["error"].lower()
+
+
+def test_close_all_closes_both_account_types():
+    """close_all_positions with no args should close both paper and live."""
+    from tools.alpaca import close_all_positions
+    close_calls = []
+
+    def mock_close(symbol, is_paper=True, exit_reason=""):
+        close_calls.append({"symbol": symbol, "is_paper": is_paper})
+        return {"closed": True, "pnl_dollar": 0}
+
+    paper_positions = [MagicMock(symbol="SPY260327C00655000")]
+    live_positions = [MagicMock(symbol="NVDA260327C00145000")]
+
+    def mock_get_client(is_paper=True):
+        mock_client = MagicMock()
+        mock_client.get_all_positions.return_value = paper_positions if is_paper else live_positions
+        return mock_client
+
+    with patch("tools.alpaca.close_position", side_effect=mock_close), \
+         patch("tools.alpaca._get_client", side_effect=mock_get_client), \
+         patch.dict("os.environ", {"LIVE_TRADING_ENABLED": "true"}):
+        result = close_all_positions()  # No is_paper arg = close both
+
+    paper_calls = [c for c in close_calls if c["is_paper"] is True]
+    live_calls = [c for c in close_calls if c["is_paper"] is False]
+    assert len(paper_calls) > 0, "Paper positions were not closed"
+    assert len(live_calls) > 0, "Live positions were not closed"
+    assert result["positions_closed"] == 2

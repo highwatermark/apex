@@ -669,33 +669,56 @@ def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str
         return {"error": str(e), "closed": False}
 
 
-def close_all_positions(is_paper: bool = True) -> dict:
+def close_all_positions(is_paper: bool = None) -> dict:
     """
     Close all open positions. Used for force-close at 3:45pm ET.
     Calls close_position for each open position.
     Returns summary: positions_closed, total_pnl.
+
+    When is_paper is None (default): closes paper positions always, and also
+    closes live positions if LIVE_TRADING_ENABLED=true. Returns combined summary.
+    When is_paper is explicitly True or False: only closes that account (backward compat).
     """
     try:
-        if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
-            is_paper = True
+        live_enabled = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
 
-        client = _get_client(is_paper)
-        positions = client.get_all_positions()
-
-        if not positions:
-            return {"positions_closed": 0, "total_pnl": 0.0, "message": "No positions to close"}
+        # Determine which accounts to close
+        if is_paper is None:
+            # Close both: paper always, live only if enabled
+            accounts_to_close = [True]
+            if live_enabled:
+                accounts_to_close.append(False)
+        else:
+            # Explicit value: close only the requested account
+            # If live not enabled, force paper regardless
+            if not live_enabled:
+                is_paper = True
+            accounts_to_close = [is_paper]
 
         total_pnl = 0.0
         closed = 0
         errors = []
 
-        for pos in positions:
-            result = close_position(pos.symbol, is_paper=is_paper, exit_reason="force_close_3:45pm")
-            if result.get("closed"):
-                total_pnl += result.get("pnl_dollar", 0)
-                closed += 1
-            else:
-                errors.append({"symbol": pos.symbol, "error": result.get("error")})
+        for account_is_paper in accounts_to_close:
+            try:
+                client = _get_client(account_is_paper)
+                positions = client.get_all_positions()
+            except Exception as e:
+                account_label = "paper" if account_is_paper else "live"
+                logger.error(f"close_all_positions: failed to get {account_label} positions: {e}")
+                errors.append({"account": account_label, "error": str(e)})
+                continue
+
+            for pos in positions:
+                result = close_position(pos.symbol, is_paper=account_is_paper, exit_reason="force_close_3:45pm")
+                if result.get("closed"):
+                    total_pnl += result.get("pnl_dollar", 0)
+                    closed += 1
+                else:
+                    errors.append({"symbol": pos.symbol, "error": result.get("error")})
+
+        if closed == 0 and not errors:
+            return {"positions_closed": 0, "total_pnl": 0.0, "message": "No positions to close"}
 
         return {
             "positions_closed": closed,

@@ -329,8 +329,7 @@ ALL_TOOLS = [
             "properties": {
                 "is_paper": {
                     "type": "boolean",
-                    "description": "Paper account (default true)",
-                    "default": True,
+                    "description": "Default None: closes both paper and live. Pass True/False to target one account.",
                 },
             },
             "required": [],
