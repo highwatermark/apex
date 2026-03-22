@@ -29,6 +29,8 @@ MAX_LIVE_POSITION_USD = 40.00   # max premium per trade in live mode
 MAX_PAPER_POSITION_USD = 160.00
 MIN_DTE = 3                     # never buy options expiring in < 3 days
 ALLOWED_DIRECTIONS = ["call"]   # calls only in v1
+MAX_OPEN_POSITIONS = 3          # max total open positions across BOTH accounts
+DAILY_DRAWDOWN_LIMIT = 0.08     # 8% daily drawdown halt
 
 DB_PATH = Path(__file__).parent.parent / "db" / "trades.db"
 
@@ -468,6 +470,46 @@ def place_option_order(
         # Safety: force paper if not live enabled
         if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
             is_paper = True
+
+        # === HARDCODED SAFETY: Position count limit (TOTAL across both accounts) ===
+        try:
+            paper_positions = get_positions(is_paper=True)
+            live_positions = []
+            if os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+                live_positions = get_positions(is_paper=False)
+            paper_count = len([p for p in paper_positions if "error" not in p])
+            live_count = len([p for p in live_positions if "error" not in p])
+            total_open = paper_count + live_count
+            if total_open >= MAX_OPEN_POSITIONS:
+                msg = (f"Max {MAX_OPEN_POSITIONS} total positions reached "
+                       f"({total_open} open: {paper_count} paper + {live_count} live). "
+                       f"Order rejected.")
+                _send_audit(f"[APEX-1 BLOCKED] {msg}")
+                return {"error": msg, "order_placed": False}
+        except Exception as e:
+            logger.error(f"Position count check failed: {e}")
+            return {"error": f"Cannot verify position count: {e}", "order_placed": False}
+
+        # === HARDCODED SAFETY: Daily drawdown limit (applies to BOTH paper and live) ===
+        try:
+            from tools.memory import read_state as _safe_read_state
+            state = _safe_read_state()
+            if is_paper:
+                start_capital = state.get("paper_capital_start_usd", 800.0)
+            else:
+                start_capital = state.get("live_capital_start_usd", 200.0)
+            account = get_account(is_paper=is_paper)
+            current_equity = account.get("equity", start_capital)
+            drawdown = (start_capital - current_equity) / start_capital if start_capital > 0 else 0
+            if drawdown >= DAILY_DRAWDOWN_LIMIT:
+                mode = "PAPER" if is_paper else "LIVE"
+                msg = (f"Daily drawdown {drawdown:.1%} >= {DAILY_DRAWDOWN_LIMIT:.0%} limit. "
+                       f"{mode} trading halted. Equity: ${current_equity:.2f}")
+                _send_audit(f"[APEX-1 RISK HALT] {msg}")
+                return {"error": msg, "order_placed": False}
+        except Exception as e:
+            logger.error(f"Drawdown check failed: {e}")
+            return {"error": f"Cannot verify drawdown: {e}", "order_placed": False}
 
         # Extract DTE from contract symbol (format: TICKER YYMMDD C/P STRIKE)
         dte = _extract_dte(contract_symbol)
