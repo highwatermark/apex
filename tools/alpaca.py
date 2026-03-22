@@ -1,6 +1,7 @@
 """APEX-1 Alpaca Execution Layer — order placement, position management, safety limits."""
 
 import os
+import re
 import json
 import sqlite3
 import logging
@@ -14,6 +15,10 @@ from alpaca.trading.requests import (
 )
 from alpaca.trading.enums import OrderSide, TimeInForce, OrderType, AssetClass
 from dotenv import load_dotenv
+
+# OCC symbol format: 1-6 uppercase letters + 6-digit date (YYMMDD) + C/P + 8-digit strike
+# e.g. SPY260327C00655000
+_OCC_PATTERN = re.compile(r'^[A-Z]{1,6}\d{6}[CP]\d{8}$')
 
 load_dotenv(Path(__file__).parent.parent / ".env")
 
@@ -170,13 +175,148 @@ def get_positions(is_paper: bool = True) -> list:
         return [{"error": str(e)}]
 
 
-def get_option_chain(ticker: str, expiry_date: str) -> list:
+def _validate_occ_symbol(symbol: str) -> bool:
     """
-    Return available options contracts for a ticker and expiry.
-    Includes: contract_symbol, strike, bid, ask, mid, delta,
-              iv, open_interest, volume.
-    Claude uses this to select the specific contract before placing an order.
-    Target delta 0.30-0.55, slightly OTM.
+    Return True if symbol matches OCC option format (e.g. SPY260327C00655000).
+
+    OCC format: 1–6 uppercase letters (root) + 6-digit date YYMMDD + C/P + 8-digit
+    strike price (scaled by 1000, zero-padded).  This is the format Alpaca's order
+    placement API expects, so every symbol returned by get_option_chain must pass
+    this check.
+
+    Audit finding C-05 note: yfinance *also* returns symbols in OCC format, so in
+    practice there is no format mismatch between the yfinance fallback and Alpaca
+    order placement.  This validator is retained as a defence-in-depth guardrail.
+    """
+    if not symbol:
+        return False
+    return bool(_OCC_PATTERN.match(symbol))
+
+
+def _get_chain_from_alpaca(ticker: str, expiry_date: str) -> list:
+    """
+    Fetch option chain from Alpaca API.
+
+    Symbols returned here are guaranteed to be in the same OCC format that
+    place_option_order() sends to Alpaca, eliminating any format mismatch.
+    The Alpaca contract endpoint does not return live bid/ask or IV; those
+    fields are populated from close_price where available and estimated
+    otherwise.  Claude should treat bid/ask as approximate when this source
+    is used.
+
+    Because option expiries are on specific weekdays, the requested expiry_date
+    may not exist exactly.  We search a ±4-day window and snap to the closest
+    available expiry, matching the behaviour of the yfinance fallback.
+
+    Returns an empty list (not an error dict) if the Alpaca option contracts
+    endpoint is unavailable or returns no results, so the caller can fall
+    through to yfinance.
+    """
+    try:
+        from alpaca.trading.requests import GetOptionContractsRequest
+
+        target_dt = datetime.strptime(expiry_date, "%Y-%m-%d").date()
+        window_start = (target_dt - timedelta(days=4)).isoformat()
+        window_end = (target_dt + timedelta(days=4)).isoformat()
+
+        client = _get_client(is_paper=True)
+        request_params = GetOptionContractsRequest(
+            underlying_symbols=[ticker],
+            expiration_date_gte=window_start,
+            expiration_date_lte=window_end,
+        )
+        response = client.get_option_contracts(request_params)
+        raw_contracts = response.option_contracts if hasattr(response, "option_contracts") else []
+
+        if not raw_contracts:
+            logger.info(
+                f"Alpaca returned 0 contracts for {ticker} in window "
+                f"{window_start} – {window_end}"
+            )
+            return []
+
+        # Snap to the closest expiry date among the returned contracts
+        available_expiries = {
+            c.expiration_date for c in raw_contracts
+            if hasattr(c.expiration_date, "toordinal")
+        }
+        if not available_expiries:
+            return []
+
+        closest_expiry = min(available_expiries, key=lambda d: abs((d - target_dt).days))
+        logger.info(
+            f"Alpaca closest expiry for {ticker}: {closest_expiry} "
+            f"(requested {expiry_date})"
+        )
+
+        results = []
+        for contract in raw_contracts:
+            if getattr(contract, "expiration_date", None) != closest_expiry:
+                continue
+
+            symbol = str(contract.symbol)
+            if not _validate_occ_symbol(symbol):
+                logger.warning(f"Alpaca returned non-OCC symbol {symbol!r}; skipping")
+                continue
+
+            direction = _extract_direction(symbol)
+            if direction != "call":
+                continue  # calls only in v1
+
+            strike = float(contract.strike_price) if contract.strike_price else 0.0
+            oi_raw = contract.open_interest
+            oi = int(float(oi_raw)) if oi_raw is not None else 0
+            close_raw = contract.close_price
+            close_price = float(close_raw) if close_raw is not None else 0.0
+
+            # Alpaca does not provide live bid/ask via this endpoint;
+            # use close_price as a mid approximation when available.
+            mid = close_price
+            bid = round(mid * 0.95, 2) if mid > 0 else 0.0
+            ask = round(mid * 1.05, 2) if mid > 0 else 0.0
+
+            expiry_str = closest_expiry.strftime("%Y-%m-%d")
+
+            results.append({
+                "contract_symbol": symbol,
+                "strike": strike,
+                "bid": bid,
+                "ask": ask,
+                "mid": mid,
+                "spread": round(ask - bid, 2),
+                "estimated_delta": 0.0,   # enriched below in get_option_chain
+                "iv": 0.0,
+                "open_interest": oi,
+                "volume": 0,
+                "expiry": expiry_str,
+                "in_the_money": False,
+                "source": "alpaca",
+            })
+
+        logger.info(f"Alpaca chain: {len(results)} call contracts for {ticker}")
+        return results
+
+    except ImportError:
+        logger.warning("GetOptionContractsRequest not available in this alpaca-py version")
+        return []
+    except AttributeError as e:
+        logger.warning(f"Alpaca option contracts API not available: {e}")
+        return []
+    except Exception as e:
+        logger.warning(f"Alpaca option chain unavailable for {ticker}: {e}")
+        return []
+
+
+def _get_chain_from_yfinance(ticker: str, expiry_date: str) -> list:
+    """
+    Fetch option chain from yfinance.
+
+    yfinance returns contractSymbol values in OCC format (e.g. SPY260327C00655000),
+    which is the same format Alpaca's order placement API expects.  Audit finding
+    C-05 noted a potential mismatch; investigation confirms the formats are identical
+    in the current yfinance version, so this fallback is safe.
+
+    All returned symbols are validated against the OCC regex before inclusion.
     """
     try:
         import yfinance as yf
@@ -187,11 +327,10 @@ def get_option_chain(ticker: str, expiry_date: str) -> list:
         if not expirations:
             return [{"error": f"No options available for {ticker}"}]
 
-        # Find the matching or closest expiry
-        target = expiry_date
+        # Find the closest available expiry to the requested date
         closest = min(expirations, key=lambda x: abs(
             datetime.strptime(x, "%Y-%m-%d").date() -
-            datetime.strptime(target, "%Y-%m-%d").date()
+            datetime.strptime(expiry_date, "%Y-%m-%d").date()
         ))
 
         chain = tk.option_chain(closest)
@@ -200,27 +339,33 @@ def get_option_chain(ticker: str, expiry_date: str) -> list:
         if calls.empty:
             return [{"error": f"No call options for {ticker} expiring {closest}"}]
 
-        # Get current price for OTM filtering
+        # Get current price for delta estimation
         hist = tk.history(period="1d")
         current_price = float(hist["Close"].iloc[-1]) if not hist.empty else 0
 
         results = []
         for _, row in calls.iterrows():
+            symbol = row.get("contractSymbol", "")
+            if not _validate_occ_symbol(symbol):
+                logger.warning(f"yfinance returned non-OCC symbol {symbol!r}; skipping")
+                continue
+
             strike = float(row.get("strike", 0))
             bid = float(row.get("bid", 0))
             ask = float(row.get("ask", 0))
             mid = round((bid + ask) / 2, 2)
-            iv = float(row.get("impliedVolatility", 0))
-            oi = int(row.get("openInterest", 0) or 0)
-            vol = int(row.get("volume", 0) or 0)
+            iv_raw = row.get("impliedVolatility", 0)
+            iv = float(iv_raw) if iv_raw is not None and iv_raw == iv_raw else 0.0  # NaN guard
+            oi_raw = row.get("openInterest", 0)
+            oi = int(float(oi_raw)) if oi_raw is not None and oi_raw == oi_raw else 0
+            vol_raw = row.get("volume", 0)
+            vol = int(float(vol_raw)) if vol_raw is not None and vol_raw == vol_raw else 0
 
-            # Estimate delta from moneyness and IV (rough approximation)
-            # In practice, slightly OTM calls have delta 0.30-0.45
             moneyness = current_price / strike if strike > 0 else 0
             estimated_delta = _estimate_delta(moneyness, iv)
 
             results.append({
-                "contract_symbol": row.get("contractSymbol", ""),
+                "contract_symbol": symbol,
                 "strike": strike,
                 "bid": bid,
                 "ask": ask,
@@ -232,15 +377,54 @@ def get_option_chain(ticker: str, expiry_date: str) -> list:
                 "volume": vol,
                 "expiry": closest,
                 "in_the_money": row.get("inTheMoney", False),
+                "source": "yfinance",
             })
 
-        # Sort by proximity to target delta range (0.30-0.55)
         results.sort(key=lambda x: abs(x["estimated_delta"] - 0.42))
+        logger.info(f"yfinance chain: {len(results)} call contracts for {ticker}")
         return results
 
     except Exception as e:
-        logger.error(f"get_option_chain error for {ticker}: {e}")
+        logger.error(f"_get_chain_from_yfinance error for {ticker}: {e}")
         return [{"error": str(e), "ticker": ticker}]
+
+
+def get_option_chain(ticker: str, expiry_date: str) -> list:
+    """
+    Return available options contracts for a ticker and expiry.
+    Includes: contract_symbol, strike, bid, ask, mid, delta,
+              iv, open_interest, volume.
+    Claude uses this to select the specific contract before placing an order.
+    Target delta 0.30-0.55, slightly OTM.
+
+    Implementation strategy (C-05 fix):
+      1. Try Alpaca API first — symbols are guaranteed to match order placement format.
+      2. Fall back to yfinance if Alpaca is unavailable or returns nothing.
+         yfinance also uses OCC format, so the fallback is format-safe.
+      3. All returned symbols are validated against the OCC regex before inclusion.
+    """
+    # --- Attempt 1: Alpaca ---
+    alpaca_results = _get_chain_from_alpaca(ticker, expiry_date)
+    if alpaca_results and "error" not in alpaca_results[0]:
+        # Enrich delta estimates using current price if available
+        try:
+            import yfinance as yf
+            hist = yf.Ticker(ticker).history(period="1d")
+            current_price = float(hist["Close"].iloc[-1]) if not hist.empty else 0
+            if current_price > 0:
+                for contract in alpaca_results:
+                    strike = contract["strike"]
+                    moneyness = current_price / strike if strike > 0 else 0
+                    contract["estimated_delta"] = _estimate_delta(moneyness, contract["iv"])
+        except Exception:
+            pass  # delta estimates remain 0.0; non-critical
+
+        alpaca_results.sort(key=lambda x: abs(x["estimated_delta"] - 0.42))
+        return alpaca_results
+
+    # --- Attempt 2: yfinance fallback ---
+    logger.info(f"Falling back to yfinance for {ticker} option chain")
+    return _get_chain_from_yfinance(ticker, expiry_date)
 
 
 def _estimate_delta(moneyness: float, iv: float) -> float:
@@ -521,7 +705,6 @@ def _extract_dte(contract_symbol: str) -> int:
     try:
         # OCC format: SYMBOL + YYMMDD + C/P + STRIKE(8 digits)
         # Find the date portion — it's 6 digits before C or P
-        import re
         match = re.search(r'(\d{6})[CP]', contract_symbol)
         if match:
             date_str = match.group(1)
@@ -534,7 +717,6 @@ def _extract_dte(contract_symbol: str) -> int:
 
 def _extract_direction(contract_symbol: str) -> str:
     """Extract direction (call/put) from OCC option symbol."""
-    import re
     match = re.search(r'\d{6}([CP])', contract_symbol)
     if match:
         return "call" if match.group(1) == "C" else "put"
@@ -543,6 +725,5 @@ def _extract_direction(contract_symbol: str) -> str:
 
 def _extract_ticker(contract_symbol: str) -> str:
     """Extract ticker from OCC option symbol."""
-    import re
     match = re.match(r'^([A-Z]+)\d', contract_symbol)
     return match.group(1) if match else contract_symbol
