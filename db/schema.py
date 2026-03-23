@@ -69,6 +69,10 @@ def init_db():
         )
     """)
 
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_contract ON trades(contract_symbol)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_date ON trades(date)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_open ON trades(exit_price) WHERE exit_price IS NULL")
+
     conn.commit()
     conn.close()
     print(f"[APEX-1] Database initialized at {DB_PATH}")

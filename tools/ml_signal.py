@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger("apex")
@@ -60,16 +60,16 @@ def get_ml_signals() -> dict:
         signals = data if isinstance(data, list) else [data]
 
         # Freshness check
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         fresh_signals = []
         for sig in signals:
             ts = sig.get("timestamp")
             if ts:
                 try:
-                    sig_time = datetime.fromisoformat(ts.replace("Z", "+00:00").replace("+00:00", ""))
+                    sig_time = datetime.fromisoformat(ts.replace("Z", "+00:00"))
                 except (ValueError, AttributeError):
                     try:
-                        sig_time = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+                        sig_time = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
                     except (ValueError, AttributeError):
                         sig_time = now  # Can't parse, treat as fresh
 

@@ -16,6 +16,15 @@ from alpaca.trading.requests import (
 from alpaca.trading.enums import OrderSide, TimeInForce, OrderType, AssetClass
 from dotenv import load_dotenv
 
+from config import (
+    MAX_LIVE_POSITION_USD,
+    MAX_PAPER_POSITION_USD,
+    MIN_DTE,
+    ALLOWED_DIRECTIONS,
+    MAX_OPEN_POSITIONS,
+    DAILY_DRAWDOWN_LIMIT_PCT,
+)
+
 # OCC symbol format: 1-6 uppercase letters + 6-digit date (YYMMDD) + C/P + 8-digit strike
 # e.g. SPY260327C00655000
 _OCC_PATTERN = re.compile(r'^[A-Z]{1,6}\d{6}[CP]\d{8}$')
@@ -23,14 +32,6 @@ _OCC_PATTERN = re.compile(r'^[A-Z]{1,6}\d{6}[CP]\d{8}$')
 load_dotenv(Path(__file__).parent.parent / ".env")
 
 logger = logging.getLogger("apex")
-
-# Safety limits — hardcoded, never overridden by Claude's reasoning
-MAX_LIVE_POSITION_USD = 40.00   # max premium per trade in live mode
-MAX_PAPER_POSITION_USD = 160.00
-MIN_DTE = 3                     # never buy options expiring in < 3 days
-ALLOWED_DIRECTIONS = ["call"]   # calls only in v1
-MAX_OPEN_POSITIONS = 3          # max total open positions across BOTH accounts
-DAILY_DRAWDOWN_LIMIT = 0.08     # 8% daily drawdown halt
 
 DB_PATH = Path(__file__).parent.parent / "db" / "trades.db"
 
@@ -529,9 +530,9 @@ def place_option_order(
             account = get_account(is_paper=is_paper)
             current_equity = account.get("equity", start_capital)
             drawdown = (start_capital - current_equity) / start_capital if start_capital > 0 else 0
-            if drawdown >= DAILY_DRAWDOWN_LIMIT:
+            if drawdown >= DAILY_DRAWDOWN_LIMIT_PCT:
                 mode = "PAPER" if is_paper else "LIVE"
-                msg = (f"Daily drawdown {drawdown:.1%} >= {DAILY_DRAWDOWN_LIMIT:.0%} limit. "
+                msg = (f"Daily drawdown {drawdown:.1%} >= {DAILY_DRAWDOWN_LIMIT_PCT:.0%} limit. "
                        f"{mode} trading halted. Equity: ${current_equity:.2f}")
                 _send_audit(f"[APEX-1 RISK HALT] {msg}")
                 return {"error": msg, "order_placed": False}

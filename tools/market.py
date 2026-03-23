@@ -1,6 +1,7 @@
 """APEX-1 Market Tools — regime classification, price data, earnings blackout."""
 
 import logging
+import time
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -8,6 +9,16 @@ import pytz
 import yfinance as yf
 
 logger = logging.getLogger("apex")
+
+_last_yf_call_time = 0.0
+
+
+def _rate_limit_yf():
+    global _last_yf_call_time
+    elapsed = time.time() - _last_yf_call_time
+    if elapsed < 0.3:
+        time.sleep(0.3 - elapsed)
+    _last_yf_call_time = time.time()
 
 
 def get_regime() -> dict:
@@ -23,6 +34,7 @@ def get_regime() -> dict:
     """
     try:
         # Get VIX
+        _rate_limit_yf()
         vix_ticker = yf.Ticker("^VIX")
         vix_hist = vix_ticker.history(period="1d")
         if vix_hist.empty:
@@ -30,6 +42,7 @@ def get_regime() -> dict:
         vix = float(vix_hist["Close"].iloc[-1])
 
         # Get SPY with enough history for SMA50
+        _rate_limit_yf()
         spy = yf.Ticker("SPY")
         spy_hist = spy.history(period="3mo")
         if len(spy_hist) < 50:
@@ -82,6 +95,7 @@ def get_price_data(ticker: str) -> dict:
               opening_range_breakout (bool — did price break 15m ORB high with volume?)
     """
     try:
+        _rate_limit_yf()
         tk = yf.Ticker(ticker)
 
         # Daily data for SMAs and volume
@@ -190,6 +204,7 @@ def get_earnings_blackout(tickers: list) -> dict:
 
     for ticker in tickers:
         try:
+            _rate_limit_yf()
             tk = yf.Ticker(ticker)
             cal = tk.calendar
             if cal is not None and not (hasattr(cal, 'empty') and cal.empty):

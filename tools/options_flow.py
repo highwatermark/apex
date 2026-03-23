@@ -97,7 +97,23 @@ def get_unusual_whales_flow(lookback_hours: int = 16) -> list:
     elif isinstance(flow_data, list):
         flows = flow_data
 
-    now = datetime.now()
+    # Filter by lookback_hours using created_at timestamp
+    cutoff_time = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    filtered_by_time = []
+    for flow in flows:
+        ts_str = flow.get("created_at", "") or flow.get("timestamp", "")
+        if not ts_str:
+            filtered_by_time.append(flow)  # No timestamp — include by default
+            continue
+        try:
+            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if ts >= cutoff_time:
+                filtered_by_time.append(flow)
+        except (ValueError, TypeError):
+            filtered_by_time.append(flow)  # Can't parse — include by default
+    flows = filtered_by_time
+
+    now = datetime.now(timezone.utc)
     today = now.date()
     filtered = []
 
