@@ -74,6 +74,32 @@ def job(session_type):
             pass
 
 
+# ML Signal Generation — 8:15am ET (before premarket brief)
+def generate_signals_job():
+    """Run signal scorer to produce ML signals before premarket."""
+    if not _is_trading_day():
+        logger.info("Not a trading day — skipping signal generation")
+        return
+    try:
+        from tools.signal_scorer import generate_signals
+        logger.info("Scheduler firing: signal_generation")
+        result = generate_signals()
+        logger.info(f"Signal generation complete: {result.get('signals_accepted', 0)} signals")
+        if result.get("signals_accepted", 0) > 0:
+            from tools.telegram import send_telegram
+            top = result.get("top_signals", [])[:3]
+            top_str = ", ".join(f"{s['ticker']}(score={s['score']})" for s in top)
+            send_telegram(f"APEX-1 ML Signals: {result['signals_accepted']} candidates scored. Top: {top_str}")
+    except Exception as e:
+        logger.error(f"Signal generation crashed: {e}", exc_info=True)
+
+scheduler.add_job(
+    generate_signals_job,
+    CronTrigger(hour=8, minute=15, day_of_week="mon-fri", timezone=ET),
+    id="signal_generation",
+    name="ML Signal Generation (8:15am)",
+)
+
 # Pre-market brief — 8:30am ET
 scheduler.add_job(
     lambda: job("premarket"),

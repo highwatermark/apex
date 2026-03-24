@@ -18,84 +18,10 @@ def _make_runner_result(verdict="APPROVE", extra=None):
 
 
 # ---------------------------------------------------------------------------
-# council_pre_trade_review
+# council_pre_trade_review and council_daily_review are INLINE SKILLS
+# (embedded in prompts/trading.md as Signal Gate + Risk Gate), not agent calls.
+# Only council_post_trade_review and council_evolution_review are tool functions.
 # ---------------------------------------------------------------------------
-
-def test_council_pre_trade_returns_verdict():
-    """Council pre-trade review should return a valid verdict dict."""
-    from council.tools import council_pre_trade_review
-
-    fake_result = _make_runner_result("APPROVE")
-    with patch("council.tools._get_runner") as mock_get_runner:
-        mock_runner = MagicMock()
-        mock_runner.run_review.return_value = fake_result
-        mock_get_runner.return_value = mock_runner
-
-        result = council_pre_trade_review(
-            ticker="SPY",
-            contract_symbol="SPY260327C00655000",
-            quantity=1,
-            limit_price=1.50,
-            total_premium=150.0,
-            regime="RISK_ON",
-            signal_performance={},
-        )
-
-    assert "verdict" in result
-    assert result["verdict"] in ("APPROVE", "CONCERN", "BLOCK")
-    assert "proceed" in result
-    assert result["proceed"] is True
-
-
-def test_council_pre_trade_block_sets_proceed_false():
-    """BLOCK verdict must set proceed=False."""
-    from council.tools import council_pre_trade_review
-
-    fake_result = _make_runner_result(
-        "BLOCK",
-        {"blocking_reasons": ["Position limit exceeded"]},
-    )
-    with patch("council.tools._get_runner") as mock_get_runner:
-        mock_runner = MagicMock()
-        mock_runner.run_review.return_value = fake_result
-        mock_get_runner.return_value = mock_runner
-
-        result = council_pre_trade_review(
-            ticker="SPY",
-            contract_symbol="SPY260327C00655000",
-            quantity=5,
-            limit_price=2.00,
-            total_premium=1000.0,
-        )
-
-    assert result["verdict"] == "BLOCK"
-    assert result["proceed"] is False
-
-
-def test_council_pre_trade_concern_sets_proceed_true():
-    """CONCERN verdict must still set proceed=True (log but don't block)."""
-    from council.tools import council_pre_trade_review
-
-    fake_result = _make_runner_result(
-        "CONCERN",
-        {"concerns": ["VIX elevated"]},
-    )
-    with patch("council.tools._get_runner") as mock_get_runner:
-        mock_runner = MagicMock()
-        mock_runner.run_review.return_value = fake_result
-        mock_get_runner.return_value = mock_runner
-
-        result = council_pre_trade_review(
-            ticker="NVDA",
-            contract_symbol="NVDA260328C00145000",
-            quantity=1,
-            limit_price=1.20,
-            total_premium=120.0,
-            vix=22.0,
-        )
-
-    assert result["verdict"] == "CONCERN"
-    assert result["proceed"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -158,59 +84,7 @@ def test_council_post_trade_losing_trade():
     assert "concerns" in result
 
 
-# ---------------------------------------------------------------------------
-# council_daily_review
-# ---------------------------------------------------------------------------
-
-def test_council_daily_review_returns_verdict():
-    """Daily review should return a valid verdict dict."""
-    from council.tools import council_daily_review
-
-    fake_result = _make_runner_result("APPROVE")
-    fake_result["gate"] = "daily"
-
-    with patch("council.tools._get_runner") as mock_get_runner:
-        mock_runner = MagicMock()
-        mock_runner.run_review.return_value = fake_result
-        mock_get_runner.return_value = mock_runner
-
-        result = council_daily_review(
-            date="2026-03-22",
-            trades_today=[{"ticker": "SPY", "pnl_pct": 80}],
-            daily_pnl_dollar=120.0,
-            daily_pnl_pct=8.0,
-            trades_won=1,
-            trades_lost=0,
-        )
-
-    assert "verdict" in result
-    assert result["verdict"] in ("APPROVE", "CONCERN", "BLOCK")
-
-
-def test_council_daily_review_consecutive_losses_concern():
-    """Multiple consecutive losing days should surface as CONCERN/BLOCK."""
-    from council.tools import council_daily_review
-
-    fake_result = _make_runner_result(
-        "CONCERN",
-        {"concerns": ["3 consecutive losing days — review strategy"]},
-    )
-    fake_result["gate"] = "daily"
-
-    with patch("council.tools._get_runner") as mock_get_runner:
-        mock_runner = MagicMock()
-        mock_runner.run_review.return_value = fake_result
-        mock_get_runner.return_value = mock_runner
-
-        result = council_daily_review(
-            date="2026-03-22",
-            trades_today=[],
-            daily_pnl_dollar=-30.0,
-            daily_pnl_pct=-2.0,
-            consecutive_losing_days=3,
-        )
-
-    assert result["verdict"] in ("CONCERN", "BLOCK")
+# council_daily_review is an inline skill (prompts/postmarket.md), not a tool function.
 
 
 # ---------------------------------------------------------------------------
@@ -279,17 +153,14 @@ def test_council_tools_in_all_tools():
     from tools import ALL_TOOLS
 
     names = {t["name"] for t in ALL_TOOLS}
-    assert "council_pre_trade_review" in names
+    # Only post_trade and evolution are agent calls; pre_trade and daily are inline skills in prompts
     assert "council_post_trade_review" in names
-    assert "council_daily_review" in names
     assert "council_evolution_review" in names
 
 
 def test_council_tools_in_tool_registry():
-    """All 4 council tools must be callable via TOOL_REGISTRY."""
+    """Council agent-call tools must be callable via TOOL_REGISTRY."""
     from tools import TOOL_REGISTRY
 
-    assert callable(TOOL_REGISTRY["council_pre_trade_review"])
     assert callable(TOOL_REGISTRY["council_post_trade_review"])
-    assert callable(TOOL_REGISTRY["council_daily_review"])
     assert callable(TOOL_REGISTRY["council_evolution_review"])

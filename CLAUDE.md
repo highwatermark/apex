@@ -30,7 +30,14 @@ python scheduler.py
 python db/schema.py
 ```
 
-There are no tests or linters configured in this project.
+# Run tests
+python -m pytest tests/ -v
+
+# Generate ML signals manually
+python -c "from tools.signal_scorer import generate_signals; print(generate_signals())"
+```
+
+There are no linters configured in this project.
 
 ## Architecture
 
@@ -52,7 +59,8 @@ Scheduler (scheduler.py)  →  wakes  →  Agent Loop (agent.py)  →  calls  �
 - **tools/alpaca.py** — Order execution via `alpaca-py`. Hardcoded safety limits: $40 max premium (live), $160 (paper), DTE >= 3, calls only. Forces paper mode unless `LIVE_TRADING_ENABLED=true`. Logs every entry/exit to SQLite and sends Telegram audit.
 - **tools/market.py** — Market regime classification (VIX + SPY SMAs → RISK_ON/NEUTRAL/RISK_OFF), per-ticker momentum data via yfinance, earnings blackout check.
 - **tools/options_flow.py** — Unusual Whales API flow alerts. Filters to calls, >$50K premium, 3-14 DTE, sweeps. Scores 0.0-1.0 with sweep concentration boost.
-- **tools/ml_signal.py** — Reads external ML signals from `/Users/harilakshmanan/Cursor/autoresearch/output/latest_signal.json`. Rejects signals >4h old. Checks for ML signal decay from performance history.
+- **tools/signal_scorer.py** — Live signal scorer. Fetches UW flow alerts, scores using autoresearch-optimized params (Sharpe 8.60 config), writes `state/ml_signals.json`. Runs at 8:15am ET before premarket.
+- **tools/ml_signal.py** — Reads scored ML signals from `state/ml_signals.json`. Rejects signals >4h old. Checks for ML signal decay from performance history.
 - **tools/memory.py** — Read/write JSON state files in `state/`.
 - **tools/telegram.py** — Audit log messaging (not an approval gate).
 
@@ -70,6 +78,73 @@ Scheduler (scheduler.py)  →  wakes  →  Agent Loop (agent.py)  →  calls  �
 ## Environment
 
 Requires `.env` in project root with: `ANTHROPIC_API_KEY`, `ALPACA_API_KEY`, `ALPACA_SECRET_KEY`, `UNUSUAL_WHALES_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. `LIVE_TRADING_ENABLED=false` is the only human gate — when `true`, Claude trades live with no further approval.
+
+## Review System (gstack-inspired)
+
+Two-tier review governance in `council/` — adapted from gstack's multi-pass review council pattern.
+
+**Inline skills (zero API cost, embedded in session prompts):**
+- **Signal Gate** — 7-point checklist in `prompts/trading.md`. Validates signal confluence, source quality, ML decay, momentum alignment, source health, pattern match. FAIL = skip trade.
+- **Risk Gate** — 9-point checklist in `prompts/trading.md`. Validates position sizing, capital concentration, position count, drawdown, regime, DTE, spread quality, losing streak. FAIL = skip trade, WARN = reduce size 50%.
+- **Daily Analyst** — 7-section framework in `prompts/postmarket.md`. P&L attribution by source, signal decay scan, regime accuracy, trade frequency, capital trajectory, pattern health, tomorrow recommendation.
+
+These became skills (not agent calls) because their checks are mechanical/threshold-based — the agent already has all the data and the checks are objective.
+
+**Agent calls (separate Claude API calls, independent perspective):**
+- `council_post_trade_review` — Trade Reviewer. Assesses entry/exit quality, luck vs edge. Separate call because the agent cannot objectively grade its own trades.
+- `council_evolution_review` — Evolution Validator. Challenges weight changes for statistical validity. Separate call because the proposer cannot validate its own proposal. BLOCK verdicts are binding.
+
+**Key files**:
+- `council/runner.py` — Orchestrates reviewer API calls, parses structured verdicts (APPROVE/CONCERN/BLOCK), saves JSON artifacts to `council/verdicts/`
+- `council/tools.py` — 2 tool functions registered in `tools/__init__.py`
+- `council/prompts/trade_reviewer.md`, `council/prompts/evolution_validator.md` — Adversarial system prompts
+- `council/verdicts/` — Timestamped JSON audit trail of agent-call review decisions
+
+**Adding a new agent-call reviewer**: Create a prompt in `council/prompts/{name}.md` (format: VERDICT/REASONING/FLAGS/CONDITIONS), add the name to the appropriate gate in `council/config.py`.
+
+**Fail-open design**: If a reviewer API call errors, the runner returns CONCERN (not BLOCK).
+
+## ML Signal Scorer — Performance Baselines
+
+The signal scorer (`tools/signal_scorer.py`) uses parameters optimized by the `autoresearch-momentum` research loop (Run 2). Scoring logic ported from `prepare.py:score_signal()`, parameters from the promoted Sharpe 8.60 config in `train.py`.
+
+### Research Benchmarks (out-of-sample test set)
+
+| Metric | Value | Significance |
+|--------|-------|-------------|
+| Test Sharpe | **8.60** | Risk-adjusted return; >3.0 is exceptional |
+| Win Rate | **64.4%** | % of scored signals that were profitable |
+| Profit Factor | **5.03** | Gross profit / gross loss; >2.0 is strong |
+| Max Drawdown | **1.1%** | Worst peak-to-trough on test data |
+| Max Consecutive Losses | **3** | Longest losing streak observed |
+| Expectancy | **$284.79/trade** | Average P&L per trade |
+| Total Test Trades | **59** | Over ~30% of 90-day dataset |
+
+### What "Good" Looks Like in Live
+
+- **Win rate 55-65%** is on-target (64% in research, expect slight decay live)
+- **Win rate 50-55%** is acceptable but warrants monitoring
+- **Win rate < 50% over 10+ trades** triggers medium decay alert (weight reduced 8%)
+- **Win rate < 40% over 10+ trades** triggers high decay alert (weight reduced 15%, require UW confirmation)
+- **Win rate < 35% sustained** means the scoring parameters need re-optimization via a new autoresearch run
+
+### Scoring System
+
+- Score >= 6 (`MIN_SCORE`): signal accepted, confidence 0.60
+- Score 8-9: high conviction, confidence 0.75-0.85
+- Score 10+: very high conviction, confidence 0.85+
+- Score 12+: maximum conviction, confidence capped at 1.0
+
+### Key Scoring Drivers (from ablation testing)
+
+- **Premium size is critical** — removing premium scoring cratered Sharpe from 8.60 to 0.07
+- **Sweep detection matters** — removing sweep scoring dropped Sharpe significantly
+- **Floor trades are noise** — weight set to 0 (improved Sharpe when removed)
+- **Ticker exclusions are essential** — TSLA, MSTR, SMH, SNDK, GOOG, NVDA all tested negative
+
+### Signal Generation Schedule
+
+Runs at **8:15am ET** (15 min before premarket). Writes to `state/ml_signals.json`. APEX-1's `get_ml_signals()` reads this file and applies a 4-hour freshness check.
 
 ## Key Safety Invariants
 

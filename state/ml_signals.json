@@ -1,0 +1,74 @@
+{
+  "generated_at": "2026-03-24T06:37:12.510072+00:00",
+  "signals_fetched": 25,
+  "signals_accepted": 3,
+  "min_score": 6,
+  "signals": [
+    {
+      "ticker": "MU",
+      "direction": "call",
+      "confidence": 0.6,
+      "score": 6,
+      "score_breakdown": [
+        "vol_oi>=1.5:+1",
+        "premium>=$500000:+4",
+        "direction>=0.9(ASK):+2",
+        "singleleg:+1",
+        "dte<6:-2"
+      ],
+      "strike": 440.0,
+      "expiration": "2026-03-27",
+      "dte": 4,
+      "premium": 674096.0,
+      "underlying_price": 406.0,
+      "vol_oi_ratio": 2.14244125597837,
+      "directional_pct": 1.0,
+      "order_type": "regular",
+      "timestamp": "2026-03-24T06:37:12.510061+00:00"
+    },
+    {
+      "ticker": "MSFT",
+      "direction": "call",
+      "confidence": 0.6,
+      "score": 6,
+      "score_breakdown": [
+        "vol_oi>=3.0:+2",
+        "premium>=$250000:+2",
+        "direction>=0.9(ASK):+2",
+        "singleleg:+1",
+        "dte<14:-1"
+      ],
+      "strike": 390.0,
+      "expiration": "2026-04-02",
+      "dte": 10,
+      "premium": 316660.0,
+      "underlying_price": 382.0,
+      "vol_oi_ratio": 9.45833333333333,
+      "directional_pct": 1.0,
+      "order_type": "regular",
+      "timestamp": "2026-03-24T06:37:12.510068+00:00"
+    },
+    {
+      "ticker": "NOW",
+      "direction": "call",
+      "confidence": 0.6,
+      "score": 6,
+      "score_breakdown": [
+        "vol_oi>=3.0:+2",
+        "premium>=$250000:+2",
+        "direction>=0.9(ASK):+2",
+        "singleleg:+1",
+        "dte<14:-1"
+      ],
+      "strike": 115.0,
+      "expiration": "2026-04-02",
+      "dte": 10,
+      "premium": 388476.0,
+      "underlying_price": 111.0,
+      "vol_oi_ratio": 3.13123359580052,
+      "directional_pct": 1.0,
+      "order_type": "regular",
+      "timestamp": "2026-03-24T06:37:12.510071+00:00"
+    }
+  ]
+}

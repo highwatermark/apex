@@ -7,7 +7,7 @@ from pathlib import Path
 
 logger = logging.getLogger("apex")
 
-ML_SIGNAL_PATH = Path("/Users/harilakshmanan/Cursor/autoresearch/output/latest_signal.json")
+ML_SIGNAL_PATH = Path(__file__).parent.parent / "state" / "ml_signals.json"
 SIGNAL_PERF_PATH = Path(__file__).parent.parent / "state" / "signal_performance.json"
 
 
@@ -56,8 +56,16 @@ def get_ml_signals() -> dict:
 
         data = json.loads(ML_SIGNAL_PATH.read_text())
 
-        # Handle both single signal and list format
-        signals = data if isinstance(data, list) else [data]
+        # Handle multiple formats:
+        # - New format: {"signals": [...], "generated_at": "..."}
+        # - Legacy list: [{"ticker": ..., "confidence": ...}, ...]
+        # - Legacy single: {"ticker": ..., "confidence": ...}
+        if isinstance(data, dict) and "signals" in data:
+            signals = data["signals"]
+        elif isinstance(data, list):
+            signals = data
+        else:
+            signals = [data]
 
         # Freshness check
         now = datetime.now(timezone.utc)
