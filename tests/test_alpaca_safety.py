@@ -102,13 +102,18 @@ def test_dte_below_minimum_rejected():
 def test_premium_exceeds_live_max_rejected():
     """Live orders exceeding $40 premium must be rejected."""
     from tools.alpaca import place_option_order
+    from datetime import datetime, timedelta
+
+    # Use a date 10 days out so DTE check passes
+    future = (datetime.now() + timedelta(days=10)).strftime("%y%m%d")
+    symbol = f"SPY{future}C00655000"
 
     with patch("tools.alpaca.get_positions", return_value=[]), \
          patch("tools.memory.read_state", return_value={"live_capital_start_usd": 200.0, "paper_capital_start_usd": 800.0}), \
          patch("tools.alpaca.get_account", return_value={"equity": 200.0}), \
          patch.dict("os.environ", {"LIVE_TRADING_ENABLED": "true"}):
         result = place_option_order(
-            contract_symbol="SPY260327C00655000",
+            contract_symbol=symbol,
             quantity=1,
             limit_price=0.50,  # $50 > $40 max
             is_paper=False,

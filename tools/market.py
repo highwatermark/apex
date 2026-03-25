@@ -2,7 +2,7 @@
 
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import date as date_type, datetime, timedelta
 
 import numpy as np
 import pytz
@@ -223,8 +223,10 @@ def get_earnings_blackout(tickers: list) -> dict:
                         earnings_date = None
 
                 if earnings_date is not None:
-                    if hasattr(earnings_date, "date"):
-                        ed = earnings_date.date()
+                    if isinstance(earnings_date, date_type):
+                        ed = earnings_date  # Already a date object
+                    elif hasattr(earnings_date, "date"):
+                        ed = earnings_date.date()  # datetime → date
                     elif isinstance(earnings_date, str):
                         ed = datetime.strptime(earnings_date, "%Y-%m-%d").date()
                     else:
