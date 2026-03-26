@@ -33,6 +33,18 @@ logger = logging.getLogger("apex")
 client = anthropic.Anthropic()
 ET = pytz.timezone("America/New_York")
 
+# Model routing — use the cheapest model that can handle the reasoning complexity
+# Sonnet: complex reasoning (signal analysis, trade decisions, reflection, evolution)
+# Haiku: simple/mechanical tasks (position monitoring, force close)
+SESSION_MODELS = {
+    "premarket":   "claude-sonnet-4-20250514",   # Complex: multi-source signal analysis, stance reasoning
+    "trading":     "claude-sonnet-4-20250514",   # Complex: Signal Gate + Risk Gate checklists, contract selection
+    "monitor":     "claude-haiku-4-5-20251001",  # Simple: read positions, compare to -40%/+80% thresholds
+    "force_close": "claude-haiku-4-5-20251001",  # Simple: close everything unconditionally
+    "postmarket":  "claude-sonnet-4-20250514",   # Complex: reflection, signal attribution, pattern discovery
+    "evolution":   "claude-sonnet-4-20250514",   # Complex: statistical reasoning, weight optimization
+}
+
 
 def load_system_prompt() -> str:
     """Load the system prompt that defines APEX-1's identity and rules."""
@@ -84,20 +96,22 @@ def run_agent_session(
     Claude loops — calling tools, processing results — until stop_reason == 'end_turn'.
     max_turns is a safety ceiling only. Claude decides when it's done.
     """
+    model = SESSION_MODELS.get(session_type, "claude-sonnet-4-20250514")
     system = load_system_prompt()
     initial_message = load_session_prompt(session_type, context)
     messages = [{"role": "user", "content": initial_message}]
 
     mode_label = "[DRY RUN] " if dry_run else ""
+    model_short = "haiku" if "haiku" in model else "sonnet"
     logger.info(
-        f"{mode_label}Starting {session_type} session — "
+        f"{mode_label}Starting {session_type} session [{model_short}] — "
         f"{context.get('date', '')} {context.get('time', '')}"
     )
 
     for turn in range(max_turns):
         try:
             response = client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model=model,
                 max_tokens=4096,
                 system=system,
                 tools=ALL_TOOLS,

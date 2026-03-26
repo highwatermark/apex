@@ -7,15 +7,15 @@ COUNCIL_DIR = Path(__file__).parent
 PROMPTS_DIR = COUNCIL_DIR / "prompts"
 VERDICTS_DIR = COUNCIL_DIR / "verdicts"
 
-# Model — same as main agent for consistency
-COUNCIL_MODEL = "claude-sonnet-4-20250514"
+# Model — Haiku for cost efficiency (council reviews are focused single-prompt tasks)
+COUNCIL_MODEL = "claude-haiku-4-5-20251001"
 COUNCIL_MAX_TOKENS = 2048
 
 # Which reviewers run at each gate
+# Risk Officer, Signal Auditor, and Performance Analyst are now inline prompt skills
+# (see prompts/trading.md and prompts/postmarket.md)
 REVIEW_GATES = {
-    "pre_trade": ["risk_officer", "signal_auditor"],
     "post_trade": ["trade_reviewer"],
-    "daily": ["performance_analyst"],
     "evolution": ["evolution_validator"],
 }
 

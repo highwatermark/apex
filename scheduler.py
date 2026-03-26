@@ -57,11 +57,32 @@ ET = pytz.timezone("America/New_York")
 scheduler = BlockingScheduler(timezone=ET)
 
 
+def _has_open_positions() -> bool:
+    """Quick check for open positions via Alpaca — no Claude API call needed."""
+    try:
+        from tools.alpaca import get_positions
+        positions = get_positions(is_paper=True)
+        paper_count = len([p for p in positions if "error" not in p])
+        live_count = 0
+        if os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+            live_positions = get_positions(is_paper=False)
+            live_count = len([p for p in live_positions if "error" not in p])
+        return (paper_count + live_count) > 0
+    except Exception:
+        return True  # Fail-open: if we can't check, run the monitor
+
+
 def job(session_type):
     """Run a trading session. Catches all exceptions to prevent scheduler crash."""
     if not _is_trading_day():
         logger.info(f"Not a trading day — skipping {session_type}")
         return
+
+    # Smart monitor gate: skip Claude API call when no positions to monitor
+    if session_type == "monitor" and not _has_open_positions():
+        logger.debug("Monitor skipped — no open positions")
+        return
+
     try:
         logger.info(f"Scheduler firing: {session_type}")
         run_agent_session(session_type, get_context(session_type))
