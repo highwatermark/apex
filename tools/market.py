@@ -193,16 +193,39 @@ def _estimate_iv_rank(tk) -> int:
         return -1
 
 
+# ETFs and indexes don't have earnings — never blackout these
+ETFS_NO_EARNINGS = frozenset({
+    "SPY", "QQQ", "IWM", "DIA", "VOO", "VTI", "VXUS",
+    "XLF", "XLE", "XLK", "XLV", "XLI", "XLU", "XLB", "XLC", "XLY", "XLP", "XLRE",
+    "GLD", "SLV", "TLT", "HYG", "EEM", "EFA", "UNG", "USO",
+    "VXX", "UVXY", "SVXY",
+    "SQQQ", "TQQQ", "SPXU", "SPXL", "UPRO", "TNA", "LABU",
+    "SPXW", "SPX", "NDX", "XSP",
+    "ARKK", "ARKG", "ARKF", "ARKW",
+    "SMH", "SOXX", "XBI", "IBB", "KRE", "XHB",
+})
+
+
 def get_earnings_blackout(tickers: list) -> dict:
     """
     Return next earnings date for each ticker.
     Flag as blackout=True if earnings within 3 calendar days.
     Never trade a blacked-out ticker.
+    ETFs are always exempt (they don't have earnings).
     """
     results = {}
     now = datetime.now()
 
     for ticker in tickers:
+        # ETFs don't have earnings — always safe
+        if ticker.upper() in ETFS_NO_EARNINGS:
+            results[ticker] = {
+                "next_earnings": "N/A (ETF)",
+                "days_until": None,
+                "blackout": False,
+            }
+            continue
+
         try:
             _rate_limit_yf()
             tk = yf.Ticker(ticker)
