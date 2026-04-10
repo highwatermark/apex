@@ -118,10 +118,22 @@ def run_agent_session(
                 messages=messages,
             )
         except Exception as e:
-            logger.error(f"API call failed on turn {turn + 1}: {e}")
+            error_str = str(e)
+            logger.error(f"API call failed on turn {turn + 1}: {error_str}")
+
+            # Detect credit exhaustion — stop immediately, don't retry
+            if "credit balance is too low" in error_str:
+                logger.error("ANTHROPIC CREDITS EXHAUSTED — halting all sessions until credits refilled")
+                try:
+                    from tools.telegram import send_telegram
+                    send_telegram("APEX-1 HALTED: Anthropic API credits exhausted. Refill at console.anthropic.com.")
+                except Exception:
+                    pass
+                break
+
             try:
                 from tools.telegram import send_telegram
-                send_telegram(f"APEX-1 API ERROR in {session_type} (turn {turn+1}): {str(e)[:200]}")
+                send_telegram(f"APEX-1 API ERROR in {session_type} (turn {turn+1}): {error_str[:200]}")
             except Exception:
                 pass
             break

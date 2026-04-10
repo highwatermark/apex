@@ -92,9 +92,12 @@ def test_confidence_mapping():
 def test_parse_flow_alert_valid():
     """A well-formed UW flow alert should parse correctly."""
     from tools.signal_scorer import _parse_flow_alert
+    from datetime import datetime, timedelta
+    # Use a date 10 days out so DTE filter passes
+    future = (datetime.now() + timedelta(days=10)).strftime("%y%m%d")
     alert = {
         "ticker": "AAPL",
-        "option_chain": "AAPL260330C00200000",
+        "option_chain": f"AAPL{future}C00200000",
         "total_premium": "350000",
         "volume": 500,
         "open_interest": 1000,

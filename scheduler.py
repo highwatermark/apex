@@ -62,13 +62,15 @@ def _has_open_positions() -> bool:
     try:
         from tools.alpaca import get_positions
         positions = get_positions(is_paper=True)
-        paper_count = len([p for p in positions if "error" not in p])
+        paper_count = len([p for p in positions if isinstance(p, dict) and "error" not in p])
         live_count = 0
         if os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
             live_positions = get_positions(is_paper=False)
-            live_count = len([p for p in live_positions if "error" not in p])
-        return (paper_count + live_count) > 0
-    except Exception:
+            live_count = len([p for p in live_positions if isinstance(p, dict) and "error" not in p])
+        total = paper_count + live_count
+        return total > 0
+    except Exception as e:
+        logger.warning(f"Position check failed ({e}), running monitor as precaution")
         return True  # Fail-open: if we can't check, run the monitor
 
 
@@ -79,9 +81,11 @@ def job(session_type):
         return
 
     # Smart monitor gate: skip Claude API call when no positions to monitor
-    if session_type == "monitor" and not _has_open_positions():
-        logger.debug("Monitor skipped — no open positions")
-        return
+    if session_type == "monitor":
+        has_positions = _has_open_positions()
+        if not has_positions:
+            logger.info("Monitor skipped — no open positions")
+            return
 
     try:
         logger.info(f"Scheduler firing: {session_type}")
