@@ -1,84 +1,126 @@
-"""APEX-1 Market Tools — regime classification, price data, earnings blackout."""
+"""APEX-1 Market Tools — regime, price/momentum, earnings blackout. Alpaca-only.
+
+No external market-data vendor. Volatility regime is derived from SPY's ATM
+implied volatility (solved locally from the option chain) rather than the VIX
+index, which Alpaca does not expose. VIXY is included as secondary context.
+"""
 
 import logging
-import time
 from datetime import date as date_type, datetime, timedelta
 
-import numpy as np
 import pytz
-import yfinance as yf
+
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+
+from config import REGIME_TARGET_DTE, REGIME_VOL_RISKOFF, REGIME_VOL_NEUTRAL
+from tools.alpaca import _get_data_client, get_spot_price, get_option_chain
 
 logger = logging.getLogger("apex")
 
-_last_yf_call_time = 0.0
+
+def _bars(ticker: str, timeframe, start_days_ago: int) -> list:
+    """Fetch OHLCV bars for a ticker from Alpaca. Returns a list of Bar objects."""
+    try:
+        client = _get_data_client()
+        start = datetime.now() - timedelta(days=start_days_ago)
+        req = StockBarsRequest(symbol_or_symbols=ticker, timeframe=timeframe, start=start)
+        barset = client.get_stock_bars(req)
+        return list(barset[ticker]) if ticker in barset.data else []
+    except Exception as e:
+        logger.error(f"_bars error for {ticker} ({timeframe}): {e}")
+        return []
 
 
-def _rate_limit_yf():
-    global _last_yf_call_time
-    elapsed = time.time() - _last_yf_call_time
-    if elapsed < 0.3:
-        time.sleep(0.3 - elapsed)
-    _last_yf_call_time = time.time()
+def _spy_vol_gauge() -> float:
+    """SPY ~30-day at-the-money implied vol (decimal, e.g. 0.18) — the VIX replacement.
+
+    Targets a 30-day tenor to match VIX's 30-day constant-maturity definition (the
+    dominant calibration gap versus a short-dated read). It is skew-free ATM IV, so
+    it sits slightly below true VIX; the regime thresholds in config compensate.
+    Returns -1.0 if it cannot be computed. (`get_option_chain` snaps to the nearest
+    available expiry within a few days of the 30-day target.)
+    """
+    spot = get_spot_price("SPY")
+    if spot <= 0:
+        return -1.0
+    target_expiry = (date_type.today() + timedelta(days=REGIME_TARGET_DTE)).isoformat()
+    chain = get_option_chain("SPY", target_expiry)
+    if not chain or "error" in chain[0]:
+        return -1.0
+    near = [c["iv"] for c in chain
+            if c.get("iv", 0) > 0 and abs(c["strike"] - spot) <= spot * 0.01]
+    if not near:
+        near = [c["iv"] for c in chain if c.get("iv", 0) > 0]
+    if not near:
+        return -1.0
+    near.sort()
+    return near[len(near) // 2]  # median
 
 
 def get_regime() -> dict:
     """
     Classify current market regime. Call this first in pre-market.
-    Returns: regime ('RISK_ON'|'NEUTRAL'|'RISK_OFF'), vix, spy_price,
-             spy_vs_sma20_pct, spy_vs_sma50_pct.
+    Returns: regime ('RISK_ON'|'NEUTRAL'|'RISK_OFF'), implied_vol (SPY ~30-day ATM
+    IV as a VIX-like number), vixy, spy_price, sma_20, sma_50, spy_vs_sma20_pct,
+    spy_vs_sma50_pct.
 
-    Logic:
-      VIX > 28                          -> RISK_OFF
-      VIX 20-28 OR spy below sma20      -> NEUTRAL
-      VIX < 20 AND spy above sma20      -> RISK_ON
+    Logic (implied_vol = SPY ~30-day ATM IV x 100; thresholds in config, tunable):
+      implied_vol > REGIME_VOL_RISKOFF                       -> RISK_OFF
+      implied_vol >= REGIME_VOL_NEUTRAL OR spy below sma20    -> NEUTRAL
+      otherwise                                               -> RISK_ON
     """
     try:
-        # Get VIX
-        _rate_limit_yf()
-        vix_ticker = yf.Ticker("^VIX")
-        vix_hist = vix_ticker.history(period="1d")
-        if vix_hist.empty:
-            return {"error": "Could not fetch VIX data", "regime": "UNKNOWN"}
-        vix = float(vix_hist["Close"].iloc[-1])
-
-        # Get SPY with enough history for SMA50
-        _rate_limit_yf()
-        spy = yf.Ticker("SPY")
-        spy_hist = spy.history(period="3mo")
-        if len(spy_hist) < 50:
+        daily = _bars("SPY", TimeFrame.Day, 130)
+        if len(daily) < 50:
             return {"error": "Insufficient SPY history", "regime": "UNKNOWN"}
 
-        spy_price = float(spy_hist["Close"].iloc[-1])
-        sma_20 = float(spy_hist["Close"].tail(20).mean())
-        sma_50 = float(spy_hist["Close"].tail(50).mean())
+        closes = [float(b.close) for b in daily]
+        spy_price = get_spot_price("SPY") or closes[-1]
+        sma_20 = sum(closes[-20:]) / 20
+        sma_50 = sum(closes[-50:]) / 50
+
+        atm_iv = _spy_vol_gauge()
+        implied_vol = round(atm_iv * 100, 2) if atm_iv > 0 else -1.0
+
+        vixy_spot = get_spot_price("VIXY")  # context only; NOT used in classification
 
         spy_vs_sma20_pct = round((spy_price - sma_20) / sma_20 * 100, 2)
         spy_vs_sma50_pct = round((spy_price - sma_50) / sma_50 * 100, 2)
 
-        # Regime classification
-        if vix > 28:
+        if implied_vol < 0:
+            # Vol unavailable — fall back to trend-only, stay conservative
+            regime = "RISK_ON" if spy_price > sma_20 else "NEUTRAL"
+            vol_note = "Implied vol unavailable — regime from trend only."
+        elif implied_vol > REGIME_VOL_RISKOFF:
             regime = "RISK_OFF"
-        elif vix >= 20 or spy_price < sma_20:
+            vol_note = ""
+        elif implied_vol >= REGIME_VOL_NEUTRAL or spy_price < sma_20:
             regime = "NEUTRAL"
+            vol_note = ""
         else:
             regime = "RISK_ON"
+            vol_note = ""
 
         et = pytz.timezone("America/New_York")
         now_et = datetime.now(et)
-        market_open = now_et.hour >= 9 and now_et.minute >= 30
-        market_close = now_et.hour >= 16
-        is_market_hours = market_open and not market_close and now_et.weekday() < 5
+        is_market_hours = (
+            now_et.weekday() < 5
+            and (now_et.hour > 9 or (now_et.hour == 9 and now_et.minute >= 30))
+            and now_et.hour < 16
+        )
 
         return {
             "regime": regime,
-            "vix": round(vix, 2),
+            "implied_vol": implied_vol,            # SPY ATM IV, VIX-comparable
+            "vixy": round(vixy_spot, 2) if vixy_spot else None,
             "spy_price": round(spy_price, 2),
             "sma_20": round(sma_20, 2),
             "sma_50": round(sma_50, 2),
             "spy_vs_sma20_pct": spy_vs_sma20_pct,
             "spy_vs_sma50_pct": spy_vs_sma50_pct,
             "data_source": "live" if is_market_hours else "previous_close",
-            "note": "" if is_market_hours else "Data from previous close. Verify against premarket activity.",
+            "note": vol_note or ("" if is_market_hours else "Data from previous close."),
         }
     except Exception as e:
         logger.error(f"get_regime error: {e}")
@@ -87,57 +129,51 @@ def get_regime() -> dict:
 
 def get_price_data(ticker: str) -> dict:
     """
-    Return momentum + structure data for a ticker.
+    Return momentum + structure data for a ticker, from Alpaca bars.
     Includes: current_price, sma_20, sma_50, volume_ratio (vs 20d avg),
-              momentum_5m ('aligned'|'not_aligned'),
-              momentum_1h ('aligned'|'not_aligned'),
-              iv_rank (0-100, estimated from option chain range),
-              opening_range_breakout (bool — did price break 15m ORB high with volume?)
+              momentum_5m ('aligned'|'not_aligned'|'unknown'),
+              momentum_1h ('aligned'|'not_aligned'|'unknown'),
+              opening_range_breakout (bool — price broke the first 15m high on volume),
+              above_sma20, above_sma50.
     """
     try:
-        _rate_limit_yf()
-        tk = yf.Ticker(ticker)
-
-        # Daily data for SMAs and volume
-        daily = tk.history(period="3mo")
+        daily = _bars(ticker, TimeFrame.Day, 130)
         if len(daily) < 20:
-            return {"error": f"Insufficient history for {ticker}"}
+            return {"error": f"Insufficient history for {ticker}", "ticker": ticker}
 
-        current_price = float(daily["Close"].iloc[-1])
-        sma_20 = float(daily["Close"].tail(20).mean())
-        sma_50 = float(daily["Close"].tail(min(50, len(daily))).mean())
+        closes = [float(b.close) for b in daily]
+        volumes = [float(b.volume) for b in daily]
+        current_price = get_spot_price(ticker) or closes[-1]
+        sma_20 = sum(closes[-20:]) / 20
+        sma_50 = sum(closes[-min(50, len(closes)):]) / min(50, len(closes))
 
-        # Volume ratio
-        avg_vol_20 = float(daily["Volume"].tail(20).mean())
-        today_vol = float(daily["Volume"].iloc[-1])
+        avg_vol_20 = sum(volumes[-20:]) / 20
+        today_vol = volumes[-1]
         volume_ratio = round(today_vol / avg_vol_20, 2) if avg_vol_20 > 0 else 0
 
-        # Intraday momentum from 5m bars
-        intraday = tk.history(period="1d", interval="5m")
+        # Intraday 5-minute momentum + opening range
+        intraday = _bars(ticker, TimeFrame(5, TimeFrameUnit.Minute), 2)
         if len(intraday) >= 2:
-            last_5m_close = float(intraday["Close"].iloc[-1])
-            prev_5m_close = float(intraday["Close"].iloc[-2])
-            momentum_5m = "aligned" if last_5m_close > prev_5m_close else "not_aligned"
+            momentum_5m = "aligned" if float(intraday[-1].close) > float(intraday[-2].close) else "not_aligned"
         else:
             momentum_5m = "unknown"
 
-        # 1h momentum from hourly bars
-        hourly = tk.history(period="5d", interval="1h")
+        # 1-hour momentum
+        hourly = _bars(ticker, TimeFrame.Hour, 7)
         if len(hourly) >= 2:
-            last_1h = float(hourly["Close"].iloc[-1])
-            prev_1h = float(hourly["Close"].iloc[-2])
-            momentum_1h = "aligned" if last_1h > prev_1h else "not_aligned"
+            momentum_1h = "aligned" if float(hourly[-1].close) > float(hourly[-2].close) else "not_aligned"
         else:
             momentum_1h = "unknown"
 
-        # Opening range breakout — check if current price > first 15min high
+        # Opening range breakout: price above the first 15 min (3x 5m bars) high on volume
         orb = False
         if len(intraday) >= 3:
-            orb_high = float(intraday["High"].iloc[:3].max())  # First 15 mins (3x 5m bars)
-            orb = current_price > orb_high and volume_ratio > 1.5
-
-        # IV chain percentile estimate from option chain (NOT historical IV rank)
-        iv_chain_percentile = _estimate_iv_rank(tk)
+            # take the first 3 bars of the most recent session
+            session_day = intraday[-1].timestamp.date()
+            session_bars = [b for b in intraday if b.timestamp.date() == session_day]
+            if len(session_bars) >= 3:
+                orb_high = max(float(b.high) for b in session_bars[:3])
+                orb = current_price > orb_high and volume_ratio > 1.5
 
         return {
             "ticker": ticker,
@@ -147,7 +183,6 @@ def get_price_data(ticker: str) -> dict:
             "volume_ratio": volume_ratio,
             "momentum_5m": momentum_5m,
             "momentum_1h": momentum_1h,
-            "iv_chain_percentile": iv_chain_percentile,
             "opening_range_breakout": orb,
             "above_sma20": current_price > sma_20,
             "above_sma50": current_price > sma_50,
@@ -157,48 +192,12 @@ def get_price_data(ticker: str) -> dict:
         return {"error": str(e), "ticker": ticker}
 
 
-def _estimate_iv_rank(tk) -> int:
-    """Estimate IV chain percentile from option chain implied volatilities.
-
-    NOTE: This is NOT a historical IV rank. It measures where the median IV
-    sits within the cross-strike IV range of the nearest expiry chain.
-    A true historical IV rank would require 52-week IV history, which is not
-    available here. This metric is exposed as 'iv_chain_percentile' to avoid
-    confusion with the standard definition of IV rank.
-    """
-    try:
-        expirations = tk.options
-        if not expirations:
-            return -1
-
-        # Use nearest expiration
-        chain = tk.option_chain(expirations[0])
-        calls = chain.calls
-        if calls.empty or "impliedVolatility" not in calls.columns:
-            return -1
-
-        ivs = calls["impliedVolatility"].dropna()
-        if len(ivs) < 3:
-            return -1
-
-        current_iv = float(ivs.median())
-        # Where current (median) IV sits within the cross-strike IV range of this chain
-        iv_min = float(ivs.min())
-        iv_max = float(ivs.max())
-        if iv_max == iv_min:
-            return 50
-        rank = int((current_iv - iv_min) / (iv_max - iv_min) * 100)
-        return max(0, min(100, rank))
-    except Exception:
-        return -1
-
-
-# ETFs and indexes don't have earnings — never blackout these
+# ETFs and indexes don't have earnings — never blackout these.
 ETFS_NO_EARNINGS = frozenset({
     "SPY", "QQQ", "IWM", "DIA", "VOO", "VTI", "VXUS",
     "XLF", "XLE", "XLK", "XLV", "XLI", "XLU", "XLB", "XLC", "XLY", "XLP", "XLRE",
     "GLD", "SLV", "TLT", "HYG", "EEM", "EFA", "UNG", "USO",
-    "VXX", "UVXY", "SVXY",
+    "VXX", "UVXY", "SVXY", "VIXY",
     "SQQQ", "TQQQ", "SPXU", "SPXL", "UPRO", "TNA", "LABU",
     "SPXW", "SPX", "NDX", "XSP",
     "ARKK", "ARKG", "ARKF", "ARKW",
@@ -208,76 +207,27 @@ ETFS_NO_EARNINGS = frozenset({
 
 def get_earnings_blackout(tickers: list) -> dict:
     """
-    Return next earnings date for each ticker.
-    Flag as blackout=True if earnings within 3 calendar days.
-    Never trade a blacked-out ticker.
-    ETFs are always exempt (they don't have earnings).
+    Return earnings-blackout status for each ticker.
+
+    ETFs/indexes have no earnings and are always exempt. The core GEX universe is
+    ETFs, so this is the normal path. Single-name underlyings are treated as
+    fail-closed (blackout=True): APEX-1 does not yet wire a forward-earnings data
+    source after removing yfinance, so single names are conservatively skipped
+    until one is added (see plan). This is deliberate, not an oversight.
     """
     results = {}
-    now = datetime.now()
-
     for ticker in tickers:
-        # ETFs don't have earnings — always safe
         if ticker.upper() in ETFS_NO_EARNINGS:
             results[ticker] = {
                 "next_earnings": "N/A (ETF)",
                 "days_until": None,
                 "blackout": False,
             }
-            continue
-
-        try:
-            _rate_limit_yf()
-            tk = yf.Ticker(ticker)
-            cal = tk.calendar
-            if cal is not None and not (hasattr(cal, 'empty') and cal.empty):
-                # yfinance returns calendar as a dict or DataFrame
-                if isinstance(cal, dict):
-                    earnings_date = cal.get("Earnings Date")
-                    if isinstance(earnings_date, list) and len(earnings_date) > 0:
-                        earnings_date = earnings_date[0]
-                else:
-                    # DataFrame format
-                    if "Earnings Date" in cal.columns:
-                        earnings_date = cal["Earnings Date"].iloc[0]
-                    elif "Earnings Date" in cal.index:
-                        earnings_date = cal.loc["Earnings Date"].iloc[0]
-                    else:
-                        earnings_date = None
-
-                if earnings_date is not None:
-                    if isinstance(earnings_date, date_type):
-                        ed = earnings_date  # Already a date object
-                    elif hasattr(earnings_date, "date"):
-                        ed = earnings_date.date()  # datetime → date
-                    elif isinstance(earnings_date, str):
-                        ed = datetime.strptime(earnings_date, "%Y-%m-%d").date()
-                    else:
-                        ed = None
-
-                    if ed:
-                        days_until = (ed - now.date()).days
-                        results[ticker] = {
-                            "next_earnings": str(ed),
-                            "days_until": days_until,
-                            "blackout": abs(days_until) <= 3,
-                        }
-                        continue
-
+        else:
             results[ticker] = {
                 "next_earnings": "unknown",
                 "days_until": None,
-                "blackout": True,  # FAIL-CLOSED
-                "note": "Cannot determine earnings date — treating as blackout for safety",
+                "blackout": True,  # FAIL-CLOSED for single names
+                "note": "No forward-earnings source wired for single names — skipped for safety.",
             }
-        except Exception as e:
-            logger.error(f"Earnings check error for {ticker}: {e}")
-            results[ticker] = {
-                "next_earnings": "error",
-                "days_until": None,
-                "blackout": True,  # FAIL-CLOSED
-                "error": str(e),
-                "note": "Earnings data unavailable — treating as blackout for safety",
-            }
-
     return results

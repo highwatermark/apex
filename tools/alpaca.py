@@ -1,19 +1,25 @@
-"""APEX-1 Alpaca Execution Layer — order placement, position management, safety limits."""
+"""APEX-1 Alpaca Execution Layer — order placement, position management, safety limits.
+
+All market data comes from Alpaca (no external vendors). Option chains are
+enumerated from the contracts endpoint (open interest + EOD close) and priced
+with real-time OPRA quotes (Algo Trader Plus); greeks/IV are computed locally via
+tools.blackscholes. If a live quote is unavailable the EOD close is used as a
+clearly-flagged fallback.
+"""
 
 import os
 import re
-import json
 import sqlite3
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import (
-    MarketOrderRequest,
-    LimitOrderRequest,
-)
-from alpaca.trading.enums import OrderSide, TimeInForce, OrderType, AssetClass
+from alpaca.trading.requests import LimitOrderRequest, GetOptionContractsRequest
+from alpaca.trading.enums import OrderSide, TimeInForce, OrderType
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.historical.option import OptionHistoricalDataClient
+from alpaca.data.requests import StockLatestTradeRequest, OptionLatestQuoteRequest
 from dotenv import load_dotenv
 
 from config import (
@@ -23,7 +29,13 @@ from config import (
     ALLOWED_DIRECTIONS,
     MAX_OPEN_POSITIONS,
     DAILY_DRAWDOWN_LIMIT_PCT,
+    RISK_FRACTION,
+    MIN_CONTRACTS,
+    MAX_CONTRACTS,
+    STOP_LOSS_PCT,
+    RISK_FREE_RATE,
 )
+from tools.blackscholes import call_delta, implied_vol_call
 
 # OCC symbol format: 1-6 uppercase letters + 6-digit date (YYMMDD) + C/P + 8-digit strike
 # e.g. SPY260327C00655000
@@ -34,6 +46,9 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 logger = logging.getLogger("apex")
 
 DB_PATH = Path(__file__).parent.parent / "db" / "trades.db"
+
+_data_client = None
+_option_data_client = None
 
 
 def _get_client(is_paper: bool = True) -> TradingClient:
@@ -47,8 +62,66 @@ def _get_client(is_paper: bool = True) -> TradingClient:
     )
 
 
+def _get_data_client() -> StockHistoricalDataClient:
+    """Get (cached) Alpaca market-data client. Market data is account-agnostic."""
+    global _data_client
+    if _data_client is None:
+        _data_client = StockHistoricalDataClient(
+            api_key=os.getenv("ALPACA_API_KEY"),
+            secret_key=os.getenv("ALPACA_SECRET_KEY"),
+        )
+    return _data_client
+
+
+def _get_option_data_client() -> OptionHistoricalDataClient:
+    """Get (cached) Alpaca option market-data client for real-time OPRA quotes."""
+    global _option_data_client
+    if _option_data_client is None:
+        _option_data_client = OptionHistoricalDataClient(
+            api_key=os.getenv("ALPACA_API_KEY"),
+            secret_key=os.getenv("ALPACA_SECRET_KEY"),
+        )
+    return _option_data_client
+
+
+def _fetch_option_quotes(symbols: list) -> dict:
+    """Batch-fetch latest option quotes (real-time OPRA on Algo Trader Plus).
+
+    Returns {symbol: {"bid": float, "ask": float}} for symbols with a usable
+    two-sided quote. Empty dict on failure (caller falls back to EOD close).
+    """
+    if not symbols:
+        return {}
+    try:
+        client = _get_option_data_client()
+        req = OptionLatestQuoteRequest(symbol_or_symbols=symbols)
+        raw = client.get_option_latest_quote(req)
+        quotes = {}
+        for sym, q in raw.items():
+            bid = float(getattr(q, "bid_price", 0) or 0)
+            ask = float(getattr(q, "ask_price", 0) or 0)
+            if bid > 0 and ask > 0 and ask >= bid:
+                quotes[sym] = {"bid": bid, "ask": ask}
+        return quotes
+    except Exception as e:
+        logger.warning(f"Option quote fetch failed ({len(symbols)} symbols): {e}")
+        return {}
+
+
+def get_spot_price(ticker: str) -> float:
+    """Return the latest trade price for an underlying via Alpaca. 0.0 on failure."""
+    try:
+        client = _get_data_client()
+        req = StockLatestTradeRequest(symbol_or_symbols=ticker)
+        trade = client.get_stock_latest_trade(req)
+        return float(trade[ticker].price)
+    except Exception as e:
+        logger.error(f"get_spot_price error for {ticker}: {e}")
+        return 0.0
+
+
 def _log_trade_entry(trade_data: dict):
-    """Log trade entry to SQLite."""
+    """Log trade entry to SQLite (generic signal schema — GEX + momentum)."""
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
@@ -56,9 +129,9 @@ def _log_trade_entry(trade_data: dict):
             INSERT INTO trades (
                 date, ticker, contract_symbol, direction, entry_price,
                 quantity, premium_paid, signal_sources, conviction_score,
-                uw_score, uw_sweep_concentration, ml_confidence, ml_decay_flag,
+                signal_confidence, gex_net, gamma_regime,
                 momentum_aligned, is_paper, entry_time, regime_at_entry
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             trade_data.get("date", datetime.now().strftime("%Y-%m-%d")),
             trade_data.get("ticker", ""),
@@ -69,10 +142,9 @@ def _log_trade_entry(trade_data: dict):
             trade_data.get("premium_paid", 0),
             trade_data.get("signal_sources", ""),
             trade_data.get("conviction_score"),
-            trade_data.get("uw_score"),
-            trade_data.get("uw_sweep_concentration"),
-            trade_data.get("ml_confidence"),
-            trade_data.get("ml_decay_flag", 0),
+            trade_data.get("signal_confidence"),
+            trade_data.get("gex_net"),
+            trade_data.get("gamma_regime", ""),
             trade_data.get("momentum_aligned"),
             1 if trade_data.get("is_paper", True) else 0,
             datetime.now().isoformat(),
@@ -93,7 +165,6 @@ def _log_trade_exit(contract_symbol: str, exit_price: float, pnl_dollar: float,
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        # Get quantity from entry record for premium_received calculation
         cursor.execute(
             "SELECT quantity FROM trades WHERE contract_symbol = ? AND exit_price IS NULL ORDER BY id DESC LIMIT 1",
             (contract_symbol,)
@@ -190,41 +261,40 @@ def _validate_occ_symbol(symbol: str) -> bool:
     Return True if symbol matches OCC option format (e.g. SPY260327C00655000).
 
     OCC format: 1–6 uppercase letters (root) + 6-digit date YYMMDD + C/P + 8-digit
-    strike price (scaled by 1000, zero-padded).  This is the format Alpaca's order
+    strike price (scaled by 1000, zero-padded). This is the format Alpaca's order
     placement API expects, so every symbol returned by get_option_chain must pass
-    this check.
-
-    Audit finding C-05 note: yfinance *also* returns symbols in OCC format, so in
-    practice there is no format mismatch between the yfinance fallback and Alpaca
-    order placement.  This validator is retained as a defence-in-depth guardrail.
+    this check before it can be traded.
     """
     if not symbol:
         return False
     return bool(_OCC_PATTERN.match(symbol))
 
 
-def _get_chain_from_alpaca(ticker: str, expiry_date: str) -> list:
+# Strike band around spot to consider for calls (ATM up to ~10% OTM, where the
+# 0.30-0.55 delta target lives), and a cap on how many to price with live quotes.
+_CHAIN_STRIKE_LO = 0.98
+_CHAIN_STRIKE_HI = 1.10
+_CHAIN_MAX_QUOTED = 60
+
+
+def get_option_chain(ticker: str, expiry_date: str) -> list:
     """
-    Fetch option chain from Alpaca API.
+    Return CALL contracts for a ticker near a target expiry, sourced from Alpaca.
+    Each contract includes: contract_symbol, strike, bid, ask, mid, estimated_delta,
+    iv, open_interest, expiry, source.
 
-    Symbols returned here are guaranteed to be in the same OCC format that
-    place_option_order() sends to Alpaca, eliminating any format mismatch.
-    The Alpaca contract endpoint does not return live bid/ask or IV; those
-    fields are populated from close_price where available and estimated
-    otherwise.  Claude should treat bid/ask as approximate when this source
-    is used.
+    Pricing:
+      - Contracts (symbols, strikes, open interest, EOD close) come from the Alpaca
+        contracts endpoint.
+      - For the tradable strike band around spot, bid/ask come from real-time OPRA
+        quotes (Algo Trader Plus). If a live quote is missing, the EOD close is used
+        as a fallback and the contract's `source` is set to "alpaca_close".
+      - IV is solved locally from the mid; delta is computed from spot/strike/DTE/IV.
 
-    Because option expiries are on specific weekdays, the requested expiry_date
-    may not exist exactly.  We search a ±4-day window and snap to the closest
-    available expiry, matching the behaviour of the yfinance fallback.
-
-    Returns an empty list (not an error dict) if the Alpaca option contracts
-    endpoint is unavailable or returns no results, so the caller can fall
-    through to yfinance.
+    Claude uses this to select a contract before placing an order
+    (target delta 0.30-0.55, slightly OTM).
     """
     try:
-        from alpaca.trading.requests import GetOptionContractsRequest
-
         target_dt = datetime.strptime(expiry_date, "%Y-%m-%d").date()
         window_start = (target_dt - timedelta(days=4)).isoformat()
         window_end = (target_dt + timedelta(days=4)).isoformat()
@@ -232,244 +302,151 @@ def _get_chain_from_alpaca(ticker: str, expiry_date: str) -> list:
         client = _get_client(is_paper=True)
         request_params = GetOptionContractsRequest(
             underlying_symbols=[ticker],
+            type="call",
             expiration_date_gte=window_start,
             expiration_date_lte=window_end,
+            limit=500,
         )
         response = client.get_option_contracts(request_params)
         raw_contracts = response.option_contracts if hasattr(response, "option_contracts") else []
-
-        if not raw_contracts:
-            logger.info(
-                f"Alpaca returned 0 contracts for {ticker} in window "
-                f"{window_start} – {window_end}"
-            )
-            return []
-
-        # Snap to the closest expiry date among the returned contracts
-        available_expiries = {
-            c.expiration_date for c in raw_contracts
-            if hasattr(c.expiration_date, "toordinal")
-        }
-        if not available_expiries:
-            return []
-
-        closest_expiry = min(available_expiries, key=lambda d: abs((d - target_dt).days))
-        logger.info(
-            f"Alpaca closest expiry for {ticker}: {closest_expiry} "
-            f"(requested {expiry_date})"
-        )
-
-        results = []
-        for contract in raw_contracts:
-            if getattr(contract, "expiration_date", None) != closest_expiry:
-                continue
-
-            symbol = str(contract.symbol)
-            if not _validate_occ_symbol(symbol):
-                logger.warning(f"Alpaca returned non-OCC symbol {symbol!r}; skipping")
-                continue
-
-            direction = _extract_direction(symbol)
-            if direction != "call":
-                continue  # calls only in v1
-
-            strike = float(contract.strike_price) if contract.strike_price else 0.0
-            oi_raw = contract.open_interest
-            oi = int(float(oi_raw)) if oi_raw is not None else 0
-            close_raw = contract.close_price
-            close_price = float(close_raw) if close_raw is not None else 0.0
-
-            # Alpaca does not provide live bid/ask via this endpoint;
-            # use close_price as a mid approximation when available.
-            mid = close_price
-            bid = round(mid * 0.95, 2) if mid > 0 else 0.0
-            ask = round(mid * 1.05, 2) if mid > 0 else 0.0
-
-            expiry_str = closest_expiry.strftime("%Y-%m-%d")
-
-            results.append({
-                "contract_symbol": symbol,
-                "strike": strike,
-                "bid": bid,
-                "ask": ask,
-                "mid": mid,
-                "spread": round(ask - bid, 2),
-                "estimated_delta": 0.0,   # enriched below in get_option_chain
-                "iv": 0.0,
-                "open_interest": oi,
-                "volume": 0,
-                "expiry": expiry_str,
-                "in_the_money": False,
-                "source": "alpaca",
-            })
-
-        logger.info(f"Alpaca chain: {len(results)} call contracts for {ticker}")
-        return results
-
-    except ImportError:
-        logger.warning("GetOptionContractsRequest not available in this alpaca-py version")
-        return []
-    except AttributeError as e:
-        logger.warning(f"Alpaca option contracts API not available: {e}")
-        return []
     except Exception as e:
-        logger.warning(f"Alpaca option chain unavailable for {ticker}: {e}")
-        return []
-
-
-def _get_chain_from_yfinance(ticker: str, expiry_date: str) -> list:
-    """
-    Fetch option chain from yfinance.
-
-    yfinance returns contractSymbol values in OCC format (e.g. SPY260327C00655000),
-    which is the same format Alpaca's order placement API expects.  Audit finding
-    C-05 noted a potential mismatch; investigation confirms the formats are identical
-    in the current yfinance version, so this fallback is safe.
-
-    All returned symbols are validated against the OCC regex before inclusion.
-    """
-    try:
-        import yfinance as yf
-
-        tk = yf.Ticker(ticker)
-        expirations = tk.options
-
-        if not expirations:
-            return [{"error": f"No options available for {ticker}"}]
-
-        # Find the closest available expiry to the requested date
-        closest = min(expirations, key=lambda x: abs(
-            datetime.strptime(x, "%Y-%m-%d").date() -
-            datetime.strptime(expiry_date, "%Y-%m-%d").date()
-        ))
-
-        chain = tk.option_chain(closest)
-        calls = chain.calls
-
-        if calls.empty:
-            return [{"error": f"No call options for {ticker} expiring {closest}"}]
-
-        # Get current price for delta estimation
-        hist = tk.history(period="1d")
-        current_price = float(hist["Close"].iloc[-1]) if not hist.empty else 0
-
-        results = []
-        for _, row in calls.iterrows():
-            symbol = row.get("contractSymbol", "")
-            if not _validate_occ_symbol(symbol):
-                logger.warning(f"yfinance returned non-OCC symbol {symbol!r}; skipping")
-                continue
-
-            strike = float(row.get("strike", 0))
-            bid = float(row.get("bid", 0))
-            ask = float(row.get("ask", 0))
-            mid = round((bid + ask) / 2, 2)
-            iv_raw = row.get("impliedVolatility", 0)
-            iv = float(iv_raw) if iv_raw is not None and iv_raw == iv_raw else 0.0  # NaN guard
-            oi_raw = row.get("openInterest", 0)
-            oi = int(float(oi_raw)) if oi_raw is not None and oi_raw == oi_raw else 0
-            vol_raw = row.get("volume", 0)
-            vol = int(float(vol_raw)) if vol_raw is not None and vol_raw == vol_raw else 0
-
-            moneyness = current_price / strike if strike > 0 else 0
-            try:
-                chain_dte = (datetime.strptime(closest, "%Y-%m-%d").date() - datetime.now().date()).days
-            except Exception:
-                chain_dte = 7
-            estimated_delta = _estimate_delta(moneyness, iv, chain_dte)
-
-            results.append({
-                "contract_symbol": symbol,
-                "strike": strike,
-                "bid": bid,
-                "ask": ask,
-                "mid": mid,
-                "spread": round(ask - bid, 2),
-                "estimated_delta": estimated_delta,
-                "iv": round(iv, 4),
-                "open_interest": oi,
-                "volume": vol,
-                "expiry": closest,
-                "in_the_money": row.get("inTheMoney", False),
-                "source": "yfinance",
-            })
-
-        results.sort(key=lambda x: abs(x["estimated_delta"] - 0.42))
-        logger.info(f"yfinance chain: {len(results)} call contracts for {ticker}")
-        return results
-
-    except Exception as e:
-        logger.error(f"_get_chain_from_yfinance error for {ticker}: {e}")
+        logger.error(f"get_option_chain error for {ticker}: {e}")
         return [{"error": str(e), "ticker": ticker}]
 
+    if not raw_contracts:
+        return [{"error": f"No contracts for {ticker} near {expiry_date}", "ticker": ticker}]
 
-def get_option_chain(ticker: str, expiry_date: str) -> list:
-    """
-    Return available options contracts for a ticker and expiry.
-    Includes: contract_symbol, strike, bid, ask, mid, delta,
-              iv, open_interest, volume.
-    Claude uses this to select the specific contract before placing an order.
-    Target delta 0.30-0.55, slightly OTM.
+    available_expiries = {
+        c.expiration_date for c in raw_contracts
+        if getattr(c, "expiration_date", None) is not None
+    }
+    if not available_expiries:
+        return [{"error": f"No dated contracts for {ticker}", "ticker": ticker}]
+    closest_expiry = min(available_expiries, key=lambda d: abs((d - target_dt).days))
 
-    Implementation strategy (C-05 fix):
-      1. Try Alpaca API first — symbols are guaranteed to match order placement format.
-      2. Fall back to yfinance if Alpaca is unavailable or returns nothing.
-         yfinance also uses OCC format, so the fallback is format-safe.
-      3. All returned symbols are validated against the OCC regex before inclusion.
-    """
-    # --- Attempt 1: Alpaca ---
-    alpaca_results = _get_chain_from_alpaca(ticker, expiry_date)
-    if alpaca_results and "error" not in alpaca_results[0]:
-        # Enrich delta estimates using current price if available
-        try:
-            import yfinance as yf
-            hist = yf.Ticker(ticker).history(period="1d")
-            current_price = float(hist["Close"].iloc[-1]) if not hist.empty else 0
-            if current_price > 0:
-                for contract in alpaca_results:
-                    strike = contract["strike"]
-                    moneyness = current_price / strike if strike > 0 else 0
-                    try:
-                        contract_dte = (datetime.strptime(contract["expiry"], "%Y-%m-%d").date() - datetime.now().date()).days
-                    except Exception:
-                        contract_dte = 7
-                    contract["estimated_delta"] = _estimate_delta(moneyness, contract["iv"], contract_dte)
-        except Exception:
-            pass  # delta estimates remain 0.0; non-critical
+    spot = get_spot_price(ticker)
+    dte = (closest_expiry - datetime.now().date()).days
+    T = max(dte, 0) / 365.0
 
-        alpaca_results.sort(key=lambda x: abs(x["estimated_delta"] - 0.42))
-        return alpaca_results
+    # Build the tradable band, then cap to the strikes nearest spot for quoting.
+    band = []
+    for contract in raw_contracts:
+        if getattr(contract, "expiration_date", None) != closest_expiry:
+            continue
+        symbol = str(contract.symbol)
+        if not _validate_occ_symbol(symbol):
+            logger.warning(f"Alpaca returned non-OCC symbol {symbol!r}; skipping")
+            continue
+        strike = float(contract.strike_price) if contract.strike_price else 0.0
+        if strike <= 0:
+            continue
+        if spot > 0 and not (spot * _CHAIN_STRIKE_LO <= strike <= spot * _CHAIN_STRIKE_HI):
+            continue
+        oi = int(float(contract.open_interest)) if contract.open_interest is not None else 0
+        close_price = float(contract.close_price) if contract.close_price is not None else 0.0
+        band.append({"symbol": symbol, "strike": strike, "oi": oi, "close": close_price})
 
-    # --- Attempt 2: yfinance fallback ---
-    logger.info(f"Falling back to yfinance for {ticker} option chain")
-    return _get_chain_from_yfinance(ticker, expiry_date)
+    if not band:
+        return [{"error": f"No in-band call strikes for {ticker} @ {closest_expiry}", "ticker": ticker}]
+
+    band.sort(key=lambda c: abs(c["strike"] - spot) if spot > 0 else c["strike"])
+    band = band[:_CHAIN_MAX_QUOTED]
+
+    quotes = _fetch_option_quotes([c["symbol"] for c in band])
+
+    results = []
+    for c in band:
+        symbol, strike, oi, close_price = c["symbol"], c["strike"], c["oi"], c["close"]
+        q = quotes.get(symbol)
+        if q:
+            bid, ask = q["bid"], q["ask"]
+            mid = round((bid + ask) / 2, 2)
+            source = "alpaca_opra"
+        elif close_price > 0:
+            mid = close_price
+            bid = round(mid * 0.95, 2)
+            ask = round(mid * 1.05, 2)
+            source = "alpaca_close"
+        else:
+            continue  # no price at all — unusable
+
+        iv = implied_vol_call(mid, spot, strike, T, RISK_FREE_RATE) if (spot > 0 and T > 0) else 0.0
+        delta = call_delta(spot, strike, T, iv, RISK_FREE_RATE) if (spot > 0 and iv > 0) else 0.0
+
+        results.append({
+            "contract_symbol": symbol,
+            "strike": strike,
+            "bid": round(bid, 2),
+            "ask": round(ask, 2),
+            "mid": round(mid, 2),
+            "spread": round(ask - bid, 2),
+            "estimated_delta": round(delta, 3),
+            "iv": round(iv, 4),
+            "open_interest": oi,
+            "expiry": closest_expiry.strftime("%Y-%m-%d"),
+            "in_the_money": spot > strike if spot > 0 else False,
+            "source": source,
+        })
+
+    if not results:
+        return [{"error": f"No usable quotes for {ticker} @ {closest_expiry}", "ticker": ticker}]
+
+    results.sort(key=lambda x: abs(x["estimated_delta"] - 0.42))
+    live = sum(1 for r in results if r["source"] == "alpaca_opra")
+    logger.info(f"Alpaca chain: {len(results)} calls for {ticker} @ {closest_expiry} ({live} live-quoted)")
+    return results
 
 
 def _estimate_delta(moneyness: float, iv: float, dte: int = 7) -> float:
-    """Black-Scholes delta for a call option.
+    """Black-Scholes call delta from normalized moneyness (S/K). Thin wrapper kept
+    for the contract-selection path and unit tests."""
+    return round(call_delta(S=moneyness, K=1.0, T=max(dte, 0) / 365.0, sigma=iv, r=RISK_FREE_RATE), 3)
 
-    Args:
-        moneyness: S/K ratio (1.0 = ATM, >1.0 = ITM, <1.0 = OTM)
-        iv: Implied volatility (e.g., 0.30 for 30%)
-        dte: Days to expiration
+
+def suggest_position_size(limit_price: float, is_paper: bool = True) -> dict:
     """
-    if moneyness <= 0 or dte <= 0 or iv <= 0:
-        return 0.5 if moneyness > 0 else 0.0  # Fallback
+    Recommend a contract quantity using compounding-aware fixed-fractional sizing.
 
-    from scipy.stats import norm
-    import math
+    Risk per trade = RISK_FRACTION x current equity. The -40% stop defines the
+    dollar risk per contract (limit_price x 100 x |STOP_LOSS_PCT|), so:
+        contracts = risk_budget / risk_per_contract
+    The result is clamped to [MIN_CONTRACTS, MAX_CONTRACTS] and then to whatever
+    the MAX_*_POSITION_USD premium ceiling allows — the ceiling is the binding
+    backstop and is never exceeded.
+    """
+    if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
+        is_paper = True
 
-    S = moneyness  # Normalized: S/K
-    K = 1.0
-    T = dte / 365.0
-    r = 0.05  # Risk-free rate approximation
-    sigma = iv
+    if limit_price <= 0:
+        return {"error": "limit_price must be positive", "recommended_quantity": 0}
 
-    try:
-        d1 = (math.log(S / K) + (r + sigma**2 / 2) * T) / (sigma * math.sqrt(T))
-        return round(float(norm.cdf(d1)), 3)
-    except (ValueError, ZeroDivisionError):
-        return 0.5
+    account = get_account(is_paper=is_paper)
+    equity = account.get("equity", 0.0)
+    if not equity:
+        return {"error": "Cannot read equity for sizing", "recommended_quantity": 0}
+
+    risk_budget = RISK_FRACTION * equity
+    risk_per_contract = limit_price * 100 * abs(STOP_LOSS_PCT)
+    raw_qty = int(risk_budget // risk_per_contract) if risk_per_contract > 0 else 0
+    qty = max(MIN_CONTRACTS, min(raw_qty, MAX_CONTRACTS))
+
+    # Clamp to the hard premium ceiling (the binding backstop)
+    premium_ceiling = MAX_PAPER_POSITION_USD if is_paper else MAX_LIVE_POSITION_USD
+    max_qty_by_ceiling = int(premium_ceiling // (limit_price * 100))
+    ceiling_bound = max_qty_by_ceiling < qty
+    qty = min(qty, max_qty_by_ceiling)
+
+    return {
+        "recommended_quantity": max(qty, 0),
+        "equity": round(equity, 2),
+        "risk_budget": round(risk_budget, 2),
+        "risk_per_contract": round(risk_per_contract, 2),
+        "premium_ceiling": premium_ceiling,
+        "ceiling_is_binding": ceiling_bound or qty == max_qty_by_ceiling,
+        "note": ("Premium ceiling binds — raise MAX_*_POSITION_USD deliberately after "
+                 "the paper validation gate to let sizing compound." if ceiling_bound else
+                 "Fractional sizing within ceiling."),
+    }
 
 
 def place_option_order(
@@ -479,21 +456,25 @@ def place_option_order(
     is_paper: bool = True,
     signal_sources: str = "",
     conviction_score: float = 0.0,
-    uw_score: float = None,
-    uw_sweep_concentration: int = None,
-    ml_confidence: float = None,
-    ml_decay_flag: bool = False,
+    signal_confidence: float = None,
+    gex_net: float = None,
+    gamma_regime: str = "",
     momentum_aligned: bool = None,
     regime_at_entry: str = "",
 ) -> dict:
     """
-    Place an ASK-side limit order for an options contract.
+    Place an ASK-side limit order for a CALL options contract.
 
-    Safety checks before placing:
-      - Extract DTE from contract_symbol. Reject if DTE < MIN_DTE.
-      - Extract direction from contract_symbol. Reject if not in ALLOWED_DIRECTIONS.
-      - Compute total premium = limit_price * quantity * 100.
-        If is_paper=False AND total_premium > MAX_LIVE_POSITION_USD -> reject with error.
+    Hardcoded safety checks before placing (none overridable by the model):
+      - Total open positions across accounts < MAX_OPEN_POSITIONS.
+      - Daily drawdown < DAILY_DRAWDOWN_LIMIT_PCT.
+      - DTE >= MIN_DTE (extracted from contract_symbol).
+      - Direction in ALLOWED_DIRECTIONS (calls only).
+      - Total premium <= MAX_PAPER/LIVE_POSITION_USD.
+
+    Signal metadata (signal_sources, signal_confidence, gex_net, gamma_regime,
+    momentum_aligned, regime_at_entry) is logged to the trade journal for
+    attribution but does NOT influence the safety checks.
     """
     try:
         # Safety: force paper if not live enabled
@@ -524,9 +505,9 @@ def place_option_order(
             from tools.memory import read_state as _safe_read_state
             state = _safe_read_state()
             if is_paper:
-                start_capital = state.get("paper_capital_start_usd", 800.0)
+                start_capital = state.get("paper_capital_start_usd", 0.0)
             else:
-                start_capital = state.get("live_capital_start_usd", 200.0)
+                start_capital = state.get("live_capital_start_usd", 0.0)
             account = get_account(is_paper=is_paper)
             current_equity = account.get("equity", start_capital)
             drawdown = (start_capital - current_equity) / start_capital if start_capital > 0 else 0
@@ -567,8 +548,6 @@ def place_option_order(
 
         # Place the order
         client = _get_client(is_paper)
-
-        # For options on Alpaca, we submit a limit order on the option symbol
         order_data = LimitOrderRequest(
             symbol=contract_symbol,
             qty=quantity,
@@ -577,13 +556,10 @@ def place_option_order(
             time_in_force=TimeInForce.DAY,
             limit_price=limit_price,
         )
-
         order = client.submit_order(order_data)
 
-        # Extract ticker from contract symbol
         ticker = _extract_ticker(contract_symbol)
 
-        # Log to database
         trade_id = _log_trade_entry({
             "ticker": ticker,
             "contract_symbol": contract_symbol,
@@ -593,16 +569,14 @@ def place_option_order(
             "premium_paid": total_premium,
             "signal_sources": signal_sources,
             "conviction_score": conviction_score,
-            "uw_score": uw_score,
-            "uw_sweep_concentration": uw_sweep_concentration,
-            "ml_confidence": ml_confidence,
-            "ml_decay_flag": 1 if ml_decay_flag else 0,
+            "signal_confidence": signal_confidence,
+            "gex_net": gex_net,
+            "gamma_regime": gamma_regime,
             "momentum_aligned": 1 if momentum_aligned else 0 if momentum_aligned is not None else None,
             "is_paper": is_paper,
             "regime_at_entry": regime_at_entry,
         })
 
-        # Telegram audit
         mode = "PAPER" if is_paper else "LIVE"
         _send_audit(
             f"[APEX-1 ORDER] {mode}\n"
@@ -634,8 +608,7 @@ def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str
     """
     Close a specific position at market price.
     Log exit to trades.db: exit_price, pnl_dollar, pnl_pct, exit_reason.
-    Send Telegram audit message with P&L.
-    Return final P&L.
+    Send Telegram audit message with P&L. Return final P&L.
     """
     try:
         if not os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true":
@@ -643,7 +616,6 @@ def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str
 
         client = _get_client(is_paper)
 
-        # Get current position data before closing
         positions = client.get_all_positions()
         pos_data = None
         for pos in positions:
@@ -660,10 +632,8 @@ def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str
         unrealized_plpc = float(pos_data.unrealized_plpc) if pos_data.unrealized_plpc else 0
         qty = int(pos_data.qty)
 
-        # Close the position
         client.close_position(contract_symbol)
 
-        # Log to database
         _log_trade_exit(
             contract_symbol=contract_symbol,
             exit_price=current_price,
@@ -672,7 +642,6 @@ def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str
             exit_reason=exit_reason,
         )
 
-        # Telegram audit
         mode = "PAPER" if is_paper else "LIVE"
         pnl_emoji = "+" if unrealized_pl >= 0 else ""
         _send_audit(
@@ -701,25 +670,19 @@ def close_position(contract_symbol: str, is_paper: bool = True, exit_reason: str
 def close_all_positions(is_paper: bool = None) -> dict:
     """
     Close all open positions. Used for force-close at 3:45pm ET.
-    Calls close_position for each open position.
-    Returns summary: positions_closed, total_pnl.
 
     When is_paper is None (default): closes paper positions always, and also
     closes live positions if LIVE_TRADING_ENABLED=true. Returns combined summary.
-    When is_paper is explicitly True or False: only closes that account (backward compat).
+    When is_paper is explicitly True or False: only closes that account.
     """
     try:
         live_enabled = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
 
-        # Determine which accounts to close
         if is_paper is None:
-            # Close both: paper always, live only if enabled
             accounts_to_close = [True]
             if live_enabled:
                 accounts_to_close.append(False)
         else:
-            # Explicit value: close only the requested account
-            # If live not enabled, force paper regardless
             if not live_enabled:
                 is_paper = True
             accounts_to_close = [is_paper]
@@ -785,9 +748,7 @@ def cancel_order(order_id: str, is_paper: bool = True) -> dict:
     try:
         client = _get_client(is_paper)
         client.cancel_order_by_id(order_id)
-
         _send_audit(f"[APEX-1 CANCEL] Order {order_id} cancelled")
-
         return {"status": "cancelled", "order_id": order_id}
     except Exception as e:
         logger.error(f"cancel_order error: {e}")
@@ -797,12 +758,9 @@ def cancel_order(order_id: str, is_paper: bool = True) -> dict:
 def _extract_dte(contract_symbol: str) -> int:
     """Extract DTE from OCC option symbol format (e.g., NVDA260328C00145000)."""
     try:
-        # OCC format: SYMBOL + YYMMDD + C/P + STRIKE(8 digits)
-        # Find the date portion — it's 6 digits before C or P
         match = re.search(r'(\d{6})[CP]', contract_symbol)
         if match:
-            date_str = match.group(1)
-            expiry = datetime.strptime(date_str, "%y%m%d").date()
+            expiry = datetime.strptime(match.group(1), "%y%m%d").date()
             return (expiry - datetime.now().date()).days
         return None
     except Exception:

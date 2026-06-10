@@ -5,3 +5,6 @@ db/trades.db
 logs/*.log
 .venv/
 venv/
+
+# Local IDE / agent settings (personal)
+.claude/settings.local.json

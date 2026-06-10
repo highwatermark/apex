@@ -3,41 +3,48 @@ It is {date}. Evolution Cycle #{cycle_number}.
 Session: STRATEGY EVOLUTION
 
 1. read_state - current weights, capital, notes
-2. read_signal_performance - last 5 days of attribution data
-3. Reason about signal performance:
-   Which source has been most predictive?
-   Which is generating false positives?
-   Is confluence (dual/triple) actually improving outcomes vs single source?
+2. read_signal_performance - attribution data per source
+3. query_trades_range - pull the trades since the last evolution
+
+VALIDATION GATE (check this FIRST):
+   Count total closed trades all-time. If < 20, DO NOT retune weights — there is
+   not enough data to optimize over. Instead: confirm the signal is producing sane
+   candidates and round-trips are logging correctly, note progress toward the 20-trade
+   minimum, hold weights unchanged, and stop. You cannot evolve over an empty dataset.
+
+If >= 20 closed trades exist, proceed:
+4. Reason about signal performance:
+   Which source is most predictive — gex_breakout, gex_drift, or momentum?
+   Is the combined (gamma + momentum) setup beating either source alone?
+   Is one setup generating false positives in a particular regime?
    Are current weights optimal given the evidence?
-4. Before changing any weights, call council_evolution_review with:
-   - current_weights, proposed_weights, your reasoning (citing specific trades)
-   - trades from the last 5 days, signal_performance data
-   - any pattern promotions/demotions you plan, your hypothesis
-   The Evolution Validator will challenge statistical validity and overfitting risk.
-   - If verdict is BLOCK: revise your proposal using the validator's feedback, then re-submit.
-   - If verdict is CONCERN: proceed but address the concerns in your hypothesis.
-   - If verdict is APPROVE: apply the changes.
-   Rules: no source below 0.10, no source above 0.60, must sum to 1.0
-   Only change weights if the data supports it - no change without evidence
-5. read_patterns - review all active patterns:
-   Update confidence levels based on new sample sizes
-   Mark inactive any pattern whose win rate dropped > 15 points
-   Write any new patterns observed over the last 5 days (if sample_size >= 5)
-6. Increment evolution_cycle_count and reset trading_days_since_evolution to 0
-7. Write hypothesis to last_hypothesis:
-   Must cite specific evidence: "UW weight +8% because sweep concentration
-   signals show 71% win rate over 14 trades vs 52% for single prints."
-8. Log evolution to evolution_log table in trades.db
-9. write_state
-10. send_telegram evolution summary
+5. Before changing any weights, call council_evolution_review with:
+   - current_weights, proposed_weights, reasoning (citing specific trades)
+   - trades from the period, signal_performance data
+   - any pattern promotions/demotions, your hypothesis
+   The Evolution Validator challenges statistical validity and overfitting.
+   - BLOCK: revise using the feedback, then re-submit.
+   - CONCERN: proceed but address the concerns in your hypothesis.
+   - APPROVE: apply the changes.
+   Rules: no source below 0.10, no source above 0.80, weights must sum to 1.0.
+   Only change weights if the data supports it — no change without evidence.
+6. read_patterns - review all active patterns:
+   Update confidence by sample size; deactivate any whose win rate dropped > 15 pts;
+   write new patterns observed (only if sample_size >= 5).
+7. Increment evolution_cycle_count, reset trading_days_since_evolution to 0
+8. Write hypothesis to last_hypothesis citing specific evidence
+9. Log evolution to evolution_log in trades.db
+10. write_state
+11. send_telegram evolution summary
 
 Evolution Telegram format:
 ━━━━━━━━━━━━━━━━━━━━━━━━
 APEX-1 EVOLUTION | Cycle #{cycle_number}
 ━━━━━━━━━━━━━━━━━━━━━━━━
-Old weights: UW old% | ML old% | Mom old%
-New weights: UW new% | ML new% | Mom new%
-5-day win rate: wr% (wins/trades)
+Trades since last: [n]  (validation gate: {{met/not met}})
+Old weights: GEX old% | Momentum old%
+New weights: GEX new% | Momentum new%
+Win rate: wr% (wins/trades)
 Hypothesis: [one sentence, evidence-backed]
 Patterns: [n active | new new | retired retired]
 ━━━━━━━━━━━━━━━━━━━━━━━━

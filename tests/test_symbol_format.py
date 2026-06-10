@@ -60,11 +60,11 @@ def test_validate_occ_symbol_format_invalid():
     assert _validate_occ_symbol("SPY 26MAR27 C 655") is False
 
 
-def test_yfinance_symbol_is_occ_format():
+def test_sample_symbols_are_occ_format():
     """
-    Verify that yfinance returns symbols in OCC format (e.g. SPY260327C00655000).
-    This confirms yfinance symbols are directly compatible with Alpaca order placement.
-    If this passes, the C-05 format mismatch is NOT present in the current environment.
+    Verify representative option symbols match OCC format (e.g. SPY260327C00655000),
+    the format Alpaca's order-placement API expects. The chain is sourced from the
+    Alpaca contracts endpoint, which returns OCC symbols directly.
     """
     import re
     # OCC format regex: 1-6 uppercase letters, 6 digits (YYMMDD), C or P, 8 digits

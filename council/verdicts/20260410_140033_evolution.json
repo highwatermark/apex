@@ -1,0 +1,20 @@
+{
+  "gate": "evolution",
+  "verdict": "APPROVE",
+  "reviewers": [
+    {
+      "name": "evolution_validator",
+      "verdict": "APPROVE",
+      "reasoning": "This is a meta-evolution decision that demonstrates strong statistical discipline. The agent explicitly recognizes that zero trades across all signal sources makes weight optimization impossible \u2014 any adjustment would be curve-fitting to noise or speculation. The current 40/40/20 allocation is mathematically defensible (sums to 1.0, all weights within [0.10, 0.60] bounds) and the proposal to hold it constant is the correct move. The agent identifies the true bottleneck: execution activation, not weight tuning. The hypothesis is specific and falsifiable \u2014 it proposes lowering signal gates (accepting 70%+ ML confidence instead of higher thresholds, allowing dual-source entries with momentum confirmation) to generate the minimum 20-30 trades needed for statistically meaningful attribution in the next cycle. This is fundamentally sound: you cannot evolve weights without data, and recognizing this constraint shows judgment rather than weakness.",
+      "flags": [
+        "None. The zero-trade foundation is actually the appropriate trigger for this decision. The agent correctly rejects the temptation to \"optimize\" in the absence of evidence."
+      ],
+      "conditions": [
+        "None. The proposed hold on weights is correct. For cycle 9, once 20-30 trades with full attribution are logged, conduct a full weight review. At that point, demand sample sizes >10 per source before any weight moves >0.05. The hypothesis is actionable \u2014 operationalize the gate threshold changes immediately and log which thresholds were adjusted and why so cycle 9's review has clear causality between execution changes and results."
+      ]
+    }
+  ],
+  "blocking_reasons": [],
+  "concerns": [],
+  "timestamp": "2026-04-10T14:00:33.307456"
+}

@@ -1,0 +1,30 @@
+{
+  "gate": "evolution",
+  "verdict": "BLOCK",
+  "reviewers": [
+    {
+      "name": "evolution_validator",
+      "verdict": "BLOCK",
+      "reasoning": "This proposal violates the fundamental operating principle of evidence-based evolution. The agent is requesting a 0.10 weight increase to UW and 0.10 decrease to ML with zero empirical data: 0 trades executed all-time, 0 trades in the last 5 days, and null values across all performance metrics. The reasoning invokes an \"emergency protocol\" to break \"operational gridlock,\" but this is a bootstrapping problem, not an evolution validation problem. Changing weights to generate initial data is circular logic \u2014 you cannot justify weight allocation based on performance data that does not yet exist. The proposal also mischaracterizes the dual-source confluence requirement: if ML signals are stale (>6 hours old), the correct remedy is to address signal freshness at the infrastructure level, not to deweight ML and enable single-source execution, which abandons the confluence discipline that protects against false positives. The \"temporary\" framing is also problematic; there is no sunset clause, ",
+      "flags": [
+        "Zero trades executed: all-time trade count = 0, last 5 days = 0. Impossible to validate any weight change.",
+        "Signal staleness is an infrastructure issue, not a weighting issue. ML weight should not be reduced because signals are old; signal freshness should be fixed upstream.",
+        "\"Temporary\" adjustment has no reversion criteria, sunset date, or trade-volume threshold defined.",
+        "Proposal conflates bootstrapping (how do we get initial data?) with evolution (how do we optimize based on existing data?). These are different problems requiring different solutions.",
+        "Dual-source confluence was a deliberate design choice to reduce false positives. Abandoning it for single-source UW execution introduces unmanaged risk."
+      ],
+      "conditions": [
+        "REJECT this weight change as currently framed.",
+        "Instead: Address ML signal staleness by investigating and fixing the upstream data pipeline (API latency, polling frequency, caching logic). Do not deweight a signal because its delivery is slow.",
+        "For bootstrapping: If the system truly has zero trades and needs initial data, execute trades using the *current* weights (0.4 UW / 0.4 ML / 0.2 PM) until you have a minimum of 20-30 executed trades with full performance attribution. Then file a standard evolution review with actual data.",
+        "Alternative: If immediate single-source UW execution is operationally critical, implement it as a *separate, labeled execution mode* (e.g., \"bootstrap mode\") that runs in parallel, logs separately, and does not alter the main strategy weights. After bootstrap data is collected, perform an evidence-based evolution review to decide whether to promote UW or revert.",
+        "Resubmit an evolution review only after: (1) ML signal staleness is resolved, (2) at least 20 trades are executed under the current weight regime, and (3) each signal has sample_size \u2265 10 with non-null win rates."
+      ]
+    }
+  ],
+  "blocking_reasons": [
+    "[evolution_validator] This proposal violates the fundamental operating principle of evidence-based evolution. The agent is requesting a 0.10 weight increase to UW and 0.10 decrease to ML with zero empirical data: 0 trades executed all-time, 0 trades in the last 5 days, and null values across all performance metrics. The "
+  ],
+  "concerns": [],
+  "timestamp": "2026-04-01T14:00:34.895597"
+}

@@ -14,14 +14,14 @@ def _create_test_db(tmp_path):
         contract_symbol TEXT, direction TEXT DEFAULT 'call', entry_price REAL,
         exit_price REAL, quantity INTEGER, premium_paid REAL, premium_received REAL,
         pnl_dollar REAL, pnl_pct REAL, exit_reason TEXT, signal_sources TEXT,
-        conviction_score REAL, uw_score REAL, uw_sweep_concentration INTEGER,
-        ml_confidence REAL, ml_decay_flag INTEGER DEFAULT 0, momentum_aligned INTEGER,
+        conviction_score REAL, signal_confidence REAL, gex_net REAL,
+        gamma_regime TEXT, momentum_aligned INTEGER,
         is_paper INTEGER DEFAULT 0, entry_time TEXT, exit_time TEXT,
         regime_at_entry TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
     )""")
     today = datetime.now().strftime("%Y-%m-%d")
     conn.execute(
-        "INSERT INTO trades (date, ticker, contract_symbol, direction, entry_price, exit_price, pnl_dollar, pnl_pct, signal_sources, is_paper, quantity) VALUES (?, 'SPY', 'SPY260327C00655000', 'call', 0.35, 0.63, 28.0, 0.80, 'unusual_whales,ml_signal', 1, 1)",
+        "INSERT INTO trades (date, ticker, contract_symbol, direction, entry_price, exit_price, pnl_dollar, pnl_pct, signal_sources, is_paper, quantity) VALUES (?, 'SPY', 'SPY260327C00655000', 'call', 0.35, 0.63, 28.0, 0.80, 'gex_breakout,momentum', 1, 1)",
         (today,)
     )
     conn.execute(

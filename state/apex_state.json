@@ -1,22 +1,22 @@
 {
-  "day_number": 0,
-  "live_capital_start_usd": 200.0,
-  "live_capital_current_usd": 200.0,
-  "paper_capital_start_usd": 800.0,
-  "paper_capital_current_usd": 800.0,
+  "day_number": 1,
+  "live_capital_start_usd": 128892.06,
+  "live_capital_current_usd": 128892.06,
+  "paper_capital_start_usd": 128892.06,
+  "paper_capital_current_usd": 128892.06,
   "signal_weights": {
-    "unusual_whales": 0.4,
-    "ml_signal": 0.4,
-    "price_momentum": 0.2
+    "gex": 0.6,
+    "momentum": 0.4
   },
   "open_positions": [],
-  "last_regime": "NEUTRAL",
+  "last_regime": "UNKNOWN",
   "trading_days_since_evolution": 0,
   "evolution_cycle_count": 0,
-  "last_hypothesis": "",
+  "last_hypothesis": "Baseline reset for the GEX + momentum signal stack. No trades yet — evolution is gated until >= 20 measured paper trades exist. First objective: validate that the GEX map + momentum trigger produces sane candidates and that a full entry->exit round trip logs correctly.",
   "daily_pnl_history": [],
   "total_trades": 0,
   "total_wins": 0,
-  "agent_notes": "Day 0 Pre-Market Analysis:\n- Regime: NEUTRAL (VIX 26.78, SPY -3.76% below SMA20) - reduce position sizes by 50%\n- UW Flow: Strong activity - SPY showing massive repeated hits with 11 sweeps/90min, PLTR $721K sweep at $150 strike, MU clustered activity\n- ML: No signals available yet (file not found) - relying on UW flow only today\n- Pattern Library: Empty - building from scratch\n- Earnings: No blackouts on top candidates\n- Stance: CAUTIOUS - NEUTRAL regime + no ML confirmation = size down, focus on highest conviction UW plays only\n- Top Watchlist: SPY calls (653-655 strikes, 3/26-3/27 expiry), PLTR 150C 3/27, MU 420-430C 3/27\n- Plan: Wait for 9:45am open, check momentum alignment, enter only if 2+ signals align with reduced sizing",
-  "last_updated": "2026-03-22T07:14:50.003706"
+  "agent_notes": "ARCHITECTURE RESET (2026-06-10): Removed Unusual Whales and yfinance. Signal stack is now GEX (dealer-gamma map) + momentum, computed entirely from Alpaca. Capital figures synced to the real paper account ($128,892). Universe = SPY/QQQ/IWM. Sizing is fractional (1% equity) under the existing hard ceilings — the $160 paper ceiling currently binds, by design, until the paper validation gate is passed. Do not enable live trading until >= 20 paper trades show positive expectancy.",
+  "last_updated": "2026-06-10T00:00:00.000000",
+  "halt_until_tomorrow": false
 }

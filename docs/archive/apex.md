@@ -2,6 +2,13 @@
 ### Claude Code Development Prompt
 **Project root:** `/Users/harilakshmanan/Cursor/apex`
 
+> ⚠️ **SUPERSEDED (2026-06-10).** This is the original build spec and describes the
+> retired Unusual Whales + ML + yfinance architecture. It is kept only as a historical
+> record. For the current system — a fully owned GEX + momentum signal computed from
+> Alpaca, with no external signal vendors — see `CLAUDE.md`, `CHANGELOG.md`, and
+> `docs/plans/2026-06-10-remove-external-deps-first-principles.md`. Do not build from
+> this file.
+
 ---
 
 ## MISSION

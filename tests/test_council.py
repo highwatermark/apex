@@ -77,7 +77,7 @@ def test_council_post_trade_losing_trade():
             pnl_dollar=-80.0,
             pnl_pct=-40.0,
             exit_reason="stop_hit",
-            signal_sources="ml_signal",
+            signal_sources="gex_breakout,momentum",
         )
 
     assert result["verdict"] in ("APPROVE", "CONCERN", "BLOCK")
@@ -105,9 +105,9 @@ def test_council_evolution_review_returns_verdict():
 
         result = council_evolution_review(
             cycle_number=3,
-            current_weights={"unusual_whales": 0.45, "ml_signal": 0.35, "price_momentum": 0.20},
-            proposed_weights={"unusual_whales": 0.50, "ml_signal": 0.30, "price_momentum": 0.20},
-            weight_change_reasoning="UW win rate improved to 72% over 12 trades.",
+            current_weights={"gex": 0.60, "momentum": 0.40},
+            proposed_weights={"gex": 0.65, "momentum": 0.35},
+            weight_change_reasoning="gex_breakout win rate improved to 72% over 12 trades.",
             trades_last_5_days=[],
             signal_performance={},
         )
@@ -134,9 +134,9 @@ def test_council_evolution_review_block_sets_proceed_false():
 
         result = council_evolution_review(
             cycle_number=1,
-            current_weights={"unusual_whales": 0.45, "ml_signal": 0.35, "price_momentum": 0.20},
-            proposed_weights={"unusual_whales": 0.70, "ml_signal": 0.15, "price_momentum": 0.15},
-            weight_change_reasoning="UW did well in 3 trades.",
+            current_weights={"gex": 0.60, "momentum": 0.40},
+            proposed_weights={"gex": 0.85, "momentum": 0.15},
+            weight_change_reasoning="gex did well in 3 trades.",
             total_trades_all_time=3,
         )
 

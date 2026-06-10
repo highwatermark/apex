@@ -16,7 +16,7 @@ def test_concurrent_writes_do_not_corrupt_file(tmp_path):
     state_file = tmp_path / "apex_state.json"
     state_file.write_text(json.dumps({
         "day_number": 0, "agent_notes": "", "last_updated": "",
-        "signal_weights": {"unusual_whales": 0.4, "ml_signal": 0.4, "price_momentum": 0.2},
+        "signal_weights": {"gex": 0.6, "momentum": 0.4},
         "live_capital_start_usd": 200.0, "live_capital_current_usd": 200.0,
         "paper_capital_start_usd": 800.0, "paper_capital_current_usd": 800.0,
         "open_positions": [], "last_regime": "UNKNOWN",
@@ -58,7 +58,7 @@ def test_write_state_deep_merges_signal_weights(tmp_path):
     mem._LOCK = FileLock(tmp_path / ".apex_state.lock", timeout=10)
     state_file = tmp_path / "apex_state.json"
     state_file.write_text(json.dumps({
-        "signal_weights": {"unusual_whales": 0.4, "ml_signal": 0.4, "price_momentum": 0.2},
+        "signal_weights": {"gex": 0.6, "momentum": 0.4},
         "last_updated": "", "day_number": 0, "agent_notes": "",
         "live_capital_start_usd": 200.0, "live_capital_current_usd": 200.0,
         "paper_capital_start_usd": 800.0, "paper_capital_current_usd": 800.0,
@@ -68,15 +68,14 @@ def test_write_state_deep_merges_signal_weights(tmp_path):
         "total_trades": 0, "total_wins": 0,
     }))
 
-    mem.write_state({"signal_weights": {"unusual_whales": 0.5}})
+    mem.write_state({"signal_weights": {"gex": 0.5}})
     state = json.loads(state_file.read_text())
 
     mem.STATE_DIR = original_dir
     mem._LOCK = original_lock
 
-    assert "ml_signal" in state["signal_weights"], "ml_signal was lost during partial update"
-    assert "price_momentum" in state["signal_weights"], "price_momentum was lost"
-    assert state["signal_weights"]["unusual_whales"] == 0.5
+    assert "momentum" in state["signal_weights"], "momentum was lost during partial update"
+    assert state["signal_weights"]["gex"] == 0.5
 
 
 def test_write_state_warns_on_unknown_keys(tmp_path):
@@ -89,7 +88,7 @@ def test_write_state_warns_on_unknown_keys(tmp_path):
     state_file = tmp_path / "apex_state.json"
     state_file.write_text(json.dumps({
         "agent_notes": "", "last_updated": "", "day_number": 0,
-        "signal_weights": {"unusual_whales": 0.4, "ml_signal": 0.4, "price_momentum": 0.2},
+        "signal_weights": {"gex": 0.6, "momentum": 0.4},
         "live_capital_start_usd": 200.0, "live_capital_current_usd": 200.0,
         "paper_capital_start_usd": 800.0, "paper_capital_current_usd": 800.0,
         "open_positions": [], "last_regime": "UNKNOWN",
