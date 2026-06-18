@@ -34,13 +34,17 @@ is the Broker API (partner) tier and does not apply. 58 tests pass.
 
 ---
 
-## [0.2.0] — Implemented 2026-06-10
+## [0.2.0] — Vendor removal and GEX rebuild 2026-06-10
 
 Removed all external signal vendors and rebuilt the signal from first principles
 (see `docs/plans/2026-06-10-remove-external-deps-first-principles.md`). Phase 0
 spike confirmed Alpaca populates per-strike open interest on the contracts
 endpoint, so the GEX map uses OI-weighted gamma. All 54 tests pass; the full
 source tree byte-compiles and the tool registry is in parity.
+
+This migration landed in commit `d05363d` on **2026-06-10 at 14:45:49 UTC**
+(**7:45:49 AM PDT**). It replaced the March 2026 Unusual Whales/yfinance signal
+stack with an Alpaca-only GEX + momentum stack.
 
 ### Removed
 - **Unusual Whales** — deleted `tools/options_flow.py`, `tools/signal_scorer.py`,

@@ -10,6 +10,10 @@ environment flag that gates live trading.
 
 > **Status:** paper-validation. The system trades paper only and does not scale or
 > enable live capital until ≥ 20 closed trades show positive measured expectancy.
+>
+> **Current architecture baseline:** On **2026-06-10**, commit `d05363d` rebuilt
+> APEX-1 around an owned GEX + momentum signal and removed Unusual Whales and
+> yfinance from the active system.
 
 ---
 
@@ -76,8 +80,10 @@ Enforced in the tool layer (`tools/alpaca.py`), not just in prompts:
 | **Alpaca** | Broker + all market data | Execution, stock bars, option contracts/OI, real-time OPRA quotes (Algo Trader Plus) |
 | **Telegram** | Audit notifications | Not an approval gate |
 
-No Unusual Whales, no yfinance. VIX is not offered by Alpaca, so the volatility
-regime gauge is SPY ~30-day ATM implied vol computed locally (see
+No Unusual Whales, no yfinance. Those external vendors were removed from the
+active system on **2026-06-10** in commit `d05363d` (`Rebuild on owned GEX +
+momentum signal; remove external vendors`). VIX is not offered by Alpaca, so the
+volatility regime gauge is SPY ~30-day ATM implied vol computed locally (see
 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)).
 
 ## Repository layout
